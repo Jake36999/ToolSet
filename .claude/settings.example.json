@@ -1,0 +1,16 @@
+{
+  "comment": "Example Claude Code settings for the Aletheia Package-Repo MCP server. Copy to settings.json and update paths.",
+  "mcpServers": {
+    "aletheia-package-repo": {
+      "command": "python",
+      "args": ["D:\\Aletheia_project\\DEV_TOOLS\\ToolSet\\package_repo_mcp.py"],
+      "disabled": false,
+      "autoStart": true,
+      "env": {
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  },
+  "model": "claude-opus-4-8",
+  "theme": "dark"
+}
