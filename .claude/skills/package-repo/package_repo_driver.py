@@ -33,6 +33,18 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+# This driver prints U+2713 and U+2022 in its progress/summary output. On a
+# Windows console defaulting to cp1252 those raise UnicodeEncodeError *after*
+# the packaging has already succeeded, so the process exits 1 and every caller
+# checking the exit code reads a successful run as a failure. Force UTF-8 on
+# our own streams; the driver already sets PYTHONIOENCODING=utf-8 on the
+# subprocesses it launches, and this is the parent-process equivalent.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
+    except (AttributeError, OSError, ValueError):
+        pass  # exotic/replaced stream - fall through, output may still mangle
+
 # Default configuration
 DEFAULT_OUTPUT_FORMATS = ["json", "text"]
 DEFAULT_WORKERS = 4

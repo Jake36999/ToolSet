@@ -16,6 +16,28 @@ build/
 # Output root — runtime artifacts only
 local_tool_assist_outputs/
 
+# Generated tool output — reproducible from source, not authored content
+graphify-out/
+# scout-repo driver output. Also keeps manifest_doctor from flagging leftover
+# scout dirs as stray bundle artifacts on subsequent runs.
+aletheia_scout_*/
+# lmstudio-scout's project-local RAG (snippets, embeddings, job state). Generated,
+# and explicitly provisional — upstream measured 37% of stored snippets citing
+# files that don't exist. Never commit it as though it were settled knowledge.
+.claude/scout/
+
+# Third-party reference material (vendored repos, cloned tools studied but not
+# authored by us) — keeps tracked history to our own work. Move a specific
+# item out of this pattern only once it's deliberately adopted as an actual
+# complementary plugin/integration, not just reference material.
+*-REFERENCE/
+vendor/
+third-party/
+# Downloaded upstream repos kept for reading, not building (~81MB as of
+# 2026-08-10). See 3rd-party-tools/NOTES.md for what each one is and what was
+# actually adopted from it.
+3rd-party-tools/
+
 # OS
 .DS_Store
 Thumbs.db

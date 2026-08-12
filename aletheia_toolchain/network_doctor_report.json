@@ -1,0 +1,35 @@
+{
+  "status": "WARN",
+  "manifest_path": "D:\\Aletheia_project\\DEV_TOOLS\\ToolSet\\aletheia_toolchain\\network_manifest.csv",
+  "summary": {
+    "row_count": 25117,
+    "missing_files": 0,
+    "suspicious_paths": 0,
+    "bundle_artifacts": 4,
+    "oversize_files": 0,
+    "missing_required_paths": 0,
+    "missing_required_exts": 0,
+    "rows_exceeded_soft": false,
+    "rows_exceeded_hard": false
+  },
+  "findings": {
+    "missing_files": [],
+    "suspicious_paths": [],
+    "bundle_artifacts": [
+      "Forensic Logging & Monitoring\\intel5300_translation\\runtime_bundle_template\\csi_intel5300_translate.py",
+      "Forensic Logging & Monitoring\\intel5300_translation\\runtime_bundle_template\\intel5300_parser.py",
+      "Forensic Logging & Monitoring\\intel5300_translation\\runtime_bundle_template\\intel5300_schema.py",
+      "Forensic Logging & Monitoring\\intel5300_translation\\runtime_bundle_template\\ruview_backend.py"
+    ],
+    "oversize_files": [],
+    "missing_required_paths": [],
+    "missing_required_exts": []
+  },
+  "thresholds": {
+    "max_rows_soft": 0,
+    "max_rows_hard": 0,
+    "max_file_size": 0
+  },
+  "recommended_action": "Review warnings. Consider adding flagged directories to the exclude list.",
+  "recommended_exclude_additions": []
+}
