@@ -84,7 +84,8 @@ pathway that actively loses when picked wrongly.
 1. Claude Code auto-memory — `~/.claude/projects/D--Aletheia-project-DEV-TOOLS-ToolSet/memory/` + `MEMORY.md`. **Active, 2 facts** (toolchain state, MSIX environment).
 2. `anthropic-skills:consolidate-memory` — maintains (1).
 3. `productivity:memory-management` — a *second, competing* two-tier CLAUDE.md + `memory/` convention.
-4. Mark-XLVIII `jarvis_memory.py` — SQLite + FTS5 + vector search, typed relations, `project_id` compartmentalization. Believed the strongest system here, but **`F:` was not mounted on 2026-08-10, so this could not be re-verified** — treat its description as carried over from the handover doc, not freshly confirmed.
+4. Mark-XLVIII **`actions/jarvis_memory.py`** (not the repo root — corrected 2026-08-10) — 4,518 lines. **Verified once `F:` was mounted:** `sqlite3` ×12, `fts5`, `embedding` ×83, `vector` ×22, `project_id` ×37, `cosine` ×2. Still the strongest store here.
+4b. Mark's **second** memory system — a separate `memory/` package (`memory_manager.py` + `long_term.json`), found during the Phase 5 survey. Mark has its own internal instance of exactly the sprawl problem this section describes. Out of scope here; flagged for whoever owns Mark.
 5. `lmstudio-scout` project-local RAG at `<project>/.claude/scout/`.
 6. graphify's knowledge graph — in **two** places, not one: `D:\work\graphify-out\` (the merged cross-repo graph) *and* `ToolSet/graphify-out/` (this repo's own). An earlier draft listed only the first.
 
@@ -367,11 +368,13 @@ Skill overrides applied (project scope, dual-keyed bare + plugin-qualified):
 **Graduation path for store 5.** `lmstudio-scout`'s `.claude/scout/` RAG is now explicitly
 provisional: verify a finding against the real file, then promote it into auto-memory (facts) or
 graphify (structure). It is never cited as settled fact. `.claude/scout/` was added to `.gitignore`
-— it is generated, and given the 37% fabricated-path rate it must not be committed as though it
-were knowledge.
+— it is generated, and must not be committed as though it were settled knowledge. (The 37%
+fabricated-path figure that originally motivated this did not reproduce: Phase 4 measured 0%.
+The gitignore still stands, on the prose-accuracy grounds recorded there.)
 
-`jarvis_memory.py` was not touched, per handover rule 11 — and could not have been anyway, since
-`F:` was not mounted.
+`jarvis_memory.py` was not touched, per handover rule 11. (`F:` was unmounted at the time of this
+phase; it was later mounted for the Phase 5 survey, which inspected Mark read-only and still
+changed nothing there.)
 
 ### Phase 4 — Exercise the unverified installs 🔶 *(partly done 2026-08-10)*
 
@@ -448,9 +451,56 @@ then read the file. This is a materially different rule from "it hallucinates pa
 Still unverified: the `canvas-*` family, the 7 agents, the `coach` output-style, and the `pkm-*`
 skills — none of which any current workflow reaches. Left deliberately.
 
-### Phase 5 — MARK-XVLIII integration *(deliberately last)*
+### Phase 5 — MARK-XVLIII integration 📋 *(surveyed and designed 2026-08-10; not implemented)*
 
-See §5. Bigger than a plugin install; should not be conflated with one.
+`F:` was mounted, so Mark could finally be inspected. **Nothing in Mark was modified** — it is a live
+system, and the decision to route its traffic belongs to its owner. What follows is a costed design
+against verified code, not speculation.
+
+Routing was done by dogfooding W1: `--preflight-only` on Mark returned **184 code files, 3.0 MB,
+graphify already ingested → query the graph first**, which is what was done.
+
+#### Corrections to previously carried-over claims
+
+| Claim (from handover doc / earlier drafts) | Verified reality |
+|---|---|
+| `jarvis_memory.py` at the repo root | It is at **`actions/jarvis_memory.py`**, 4,518 lines |
+| SQLite + FTS5 + vectors + `project_id` | **Confirmed** — `sqlite3` ×12, `fts5`, `embedding` ×83, `vector` ×22, `project_id` ×37, `cosine` ×2. The description was right in substance. |
+| Vault at `Jarvis_notes/.jarvis/memory.sqlite` | **Not found anywhere in the repo.** Either external to it or not yet created. Do not assume this path. |
+| Mark has one memory system | It has **two**: `actions/jarvis_memory.py` *and* a separate `memory/` package (`memory_manager.py` + `long_term.json`). Mark has its own internal version of the sprawl problem in §2. |
+
+#### Mark's actual tool-registration contract
+
+Adding a tool to Mark is three edits, not one:
+
+1. `main.py:427` — append to `TOOL_DECLARATIONS`
+2. `actions/capability_registry.py:15` — add a `CAPABILITY_HELP` entry (`title`, `categories`, `summary`, `details`, `examples`, `safety`, `keywords`)
+3. `main.py` ~3250+ — add a dispatch branch to the `if/elif` chain (`await loop.run_in_executor(None, lambda: fn(parameters=args, ...))`)
+
+`build_registry(declarations=TOOL_DECLARATIONS, config=...)` merges 1 and 2.
+
+#### The design decision — and a correction to §5 below
+
+§5 previously argued that headroom's three MCP tools "are ordinary callable tools and slot into
+that pattern." **That is now the worst of the three options**, for the same architectural reason as
+the W5 correction: a tool can only compress content Mark's model has *already* pulled into context.
+
+| Option | Cost | Verdict |
+|---|---|---|
+| **A. Point Mark's base URL at the headroom proxy** | **One config key.** `core/model_router.py:489` reads `cfg.get("lmstudio_url") or cfg.get("llm_url")`; set `"lmstudio_url": "http://127.0.0.1:8787/v1"` in `config/runtime.json`. | ✅ **Recommended.** Zero code change, fully reversible, and it is *exactly* the topology where the 99.1% was measured — compression happens before content reaches the model. |
+| B. `compress(messages)` as a library in the send path | Edit `core/llm_client.py` / `core/model_router.py` | Viable, no extra process, but invasive and duplicates what the proxy does. |
+| C. Register the MCP tools as Mark capabilities | 3 edits above | ❌ **Rejected.** Replicates the MCP-only limitation — cannot reduce inbound context, only re-compress what already arrived. |
+
+#### Prerequisites and risks before anyone does Option A
+
+- The **proxy must be running** (`headroom proxy --port 8787`); today only the MCP server is wired,
+  and `headroom doctor` reports the proxy unreachable by design.
+- Upstream marks the **Windows proxy path `partial`** in its own platform matrix. This is the one
+  place that gap actually bites.
+- Mark also routes **OpenAI and Anthropic** (`openai_url`, `anthropic_url`). Option A should start
+  with `lmstudio_url` only — local, no cloud key, smallest blast radius.
+- `config/runtime.json` currently has **no** `lmstudio_url` key, so Mark is falling back to
+  `DEFAULT_LMSTUDIO_URL`. Adding the key is the whole change; removing it is the whole rollback.
 
 ---
 
@@ -470,19 +520,28 @@ Why headroom fits Mark specifically, against the handover doc's Mark criteria:
 
 - **No cloud key required.** Compression, retrieval and stats all run locally. It degrades to
   local-only cleanly — the exact property the handover doc says to check for.
-- **OpenAI-compatible proxy** on `127.0.0.1:8787`, which is the same shape as Mark's existing LM
-  Studio backend at `127.0.0.1:1234`. (LM Studio was **not running** during this session — that
-  pairing is untested and must not be assumed.)
+- **OpenAI-compatible proxy** on `127.0.0.1:8787`, the same shape as Mark's LM Studio backend at
+  `127.0.0.1:1234`. LM Studio was confirmed running on 2026-08-10 (19 models), so the pairing is
+  now plausible — though the proxy itself has still never been started, so the pair remains
+  untested end to end.
 - **Additive, not duplicative.** It compresses *context in flight*; `jarvis_memory.py` stores
   *knowledge at rest*. They do not compete. This is the opposite of the
   `claude-code-memory-setup` mismatch.
-- **Fits the existing registration convention.** Mark registers its own tools in `main.py` and
-  dispatches via a thread executor. `headroom_compress` / `headroom_retrieve` / `headroom_stats`
-  are ordinary callable tools and slot into that pattern.
 
-**Scope this honestly when it happens:** wiring headroom into Mark's own agent loop is materially
-more work than installing a Claude Code skill, and upstream's own platform matrix marks the Windows
-proxy path `partial`. Phase 5, with its own session.
+> **Correction (2026-08-10): "fits the existing registration convention" was the wrong conclusion.**
+> This section previously argued that `headroom_compress` / `_retrieve` / `_stats` "are ordinary
+> callable tools and slot into that pattern." Registering them as Mark capabilities is in fact the
+> **worst** of the three options, for the same architectural reason as the W5 correction: a tool can
+> only act on content the model has *already* pulled into context, so it cannot reduce what arrives.
+>
+> The survey in Phase 4/5 found a far cheaper seam: Mark's `core/model_router.py:489` reads its
+> backend URL from config (`cfg.get("lmstudio_url") or cfg.get("llm_url")`). Pointing that at the
+> headroom proxy is a **one-key config change with no code edit** — and is precisely the topology
+> where the 99.1% figure was measured. See Phase 5 for the full option comparison and prerequisites.
+
+**Scope this honestly when it happens:** the *config* change is small, but standing up a reliable
+proxy is not — upstream marks the Windows proxy path `partial` in its own platform matrix, and
+today only the MCP server is wired. Phase 5, with its own session.
 
 ---
 

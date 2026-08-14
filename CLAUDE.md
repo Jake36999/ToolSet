@@ -14,7 +14,7 @@ precedence first:
 | 1 | Claude Code auto-memory (`MEMORY.md` + `memory/`) | Facts the next session needs. **Default — start here.** |
 | 2 | graphify graph | Structure: dependencies, call paths, communities |
 | 3 | `docs/` in-repo | Durable prose for humans; decisions and rationale |
-| 4 | Mark-XLVIII `jarvis_memory.py` | Mark's own runtime knowledge. **Do not replace or wrap it** — it already exceeds every alternative here |
+| 4 | Mark-XLVIII `actions/jarvis_memory.py` (on `F:`) | Mark's own runtime knowledge. **Do not replace or wrap it** — verified 2026-08-10: SQLite + FTS5 + embeddings + vectors + `project_id`, 4,518 lines. It exceeds every alternative here |
 
 **Not terminal stores:**
 - `lmstudio-scout`'s `.claude/scout/` RAG is **an index, not a description**. Measured here

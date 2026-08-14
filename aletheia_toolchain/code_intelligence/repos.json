@@ -1,0 +1,59 @@
+{
+  "_comment": "Repositories covered by the code-intelligence store. Adding one is a data edit, not a code edit. `vault_folder` is the folder under <vault>/efforts/projects/ holding that project's notes, or null if it has none; `display` is used verbatim as both a note filename and a wikilink target, so it must not contain \\ / : * ? \" < > |.",
+  "repos": {
+    "network_management": {
+      "root": "F:\\network_management",
+      "vault_folder": "Network Management",
+      "display": "Network Management",
+      "traceable": false,
+      "trace_note": "stack spans two machines over LAN with DMZ databridges - local coverage would be structurally incomplete, not merely partial"
+    },
+    "quantule_mapper": {
+      "root": "F:\\quantule_mapper",
+      "vault_folder": "IRER - quantule mapper",
+      "display": "IRER (Quantule Mapper)",
+      "traceable": true,
+      "test_dir": "tests"
+    },
+    "knowledge_compiler_engine": {
+      "root": "F:\\knowledge_compiler_engine (DAG Engine)",
+      "vault_folder": "Custom Agent Forge",
+      "display": "Custom Agent Forge",
+      "traceable": true,
+      "test_dir": "tests"
+    },
+    "mark_xlviii": {
+      "root": "F:\\Mark-XLVIII-main\\Mark-XLVIII-main",
+      "vault_folder": "Jarvis",
+      "display": "Jarvis (Mark-XLVIII)",
+      "traceable": true,
+      "test_dir": "tests",
+      "pytest_serial": true,
+      "trace_note": "pytest.ini sets `addopts = -n auto`; xdist workers are not traced by `coverage run`, so this suite must be forced serial"
+    },
+    "remember_me": {
+      "root": "D:\\remember_me",
+      "test_root": "D:\\remember_me\\project-Mnemosyne-main\\backend",
+      "vault_folder": "remember me",
+      "display": "Remember Me",
+      "traceable": true,
+      "test_dir": "tests"
+    },
+    "toolset": {
+      "root": "D:\\Aletheia_project\\DEV_TOOLS\\ToolSet",
+      "vault_folder": "Toolset",
+      "display": "ToolSet",
+      "traceable": true,
+      "test_dir": "aletheia_toolchain/tests"
+    },
+    "agent_backend": {
+      "root": "C:\\Users\\jakem\\Documents\\Agent backend",
+      "test_root": "C:\\Users\\jakem\\Documents\\Agent backend\\backend\\python-daemon",
+      "vault_folder": null,
+      "display": "Agent Backend",
+      "traceable": true,
+      "test_dir": "tests",
+      "trace_note": "tests import `orchestrator`, which resolves only from backend/python-daemon - hence test_root differing from root"
+    }
+  }
+}
