@@ -135,6 +135,32 @@ the rest have defaults.
   evidence expired and needs a re-trace; unobserved means the suite never reached it
   and needs a test. `--fresh` on a query demands both observed and unexpired.
 
+## Component notes
+
+One note per source file, published into the project's own vault folder:
+
+```bash
+python -m code_intelligence.export_components --repo mark_xlviii --repo toolset
+```
+
+Each note answers five things: what the file is, its **role** (derived from graph
+position, never invented), what it imports and what imports it, the state it writes
+that outlives a call, and — the part static analysis cannot supply — whether it was
+**observed running** and how much of it.
+
+Only repositories with a `vault_folder` in `repos.json` are exported; the rest are
+skipped with a message rather than having a folder invented for them.
+
+Two things the note generator gets right that are easy to get wrong:
+
+- **Titles are disambiguated.** `mark_xlviii` has seven `__init__.py` files. Naming
+  notes by basename collapses them into one with no error raised — six files simply
+  absent. Colliding names grow leftward through parent directories until unique.
+- **Local variables are not IO.** The slicer records every assignment, so a busy
+  file reports over a hundred "mutations" of which most are `cfg`, `body`, `n`.
+  Only state that outlives the call — module globals, attributes, container writes
+  — is listed; locals are counted and named as bookkeeping.
+
 ## Vault hygiene
 
 The visible vault is **finished `.md` summaries a person would read**. Anything a

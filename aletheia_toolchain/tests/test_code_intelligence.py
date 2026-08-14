@@ -24,7 +24,7 @@ import unittest
 from pathlib import Path
 
 from code_intelligence import build_tier_store as bts
-from code_intelligence import config, tag_nodes, vault_audit
+from code_intelligence import config, export_components, tag_nodes, vault_audit
 
 
 def _registry(repos: dict) -> str:
@@ -271,6 +271,65 @@ class TestVaultHygiene(unittest.TestCase):
     def test_markdown_is_never_residue(self) -> None:
         residue, other = vault_audit.scan(self._vault())
         self.assertNotIn("Summary.md", [p.name for p in residue + other])
+
+
+class TestComponentNoteNaming(unittest.TestCase):
+    """Note titles must be unique, or files silently overwrite each other.
+
+    mark_xlviii has seven `__init__.py` files and toolset four. Naming on basename
+    alone collapsed them into one note with no error raised — six files just
+    quietly absent from the vault.
+    """
+
+    def test_unique_basenames_stay_short(self) -> None:
+        m = export_components.build_name_map("P", ["a/one.py", "b/two.py"])
+        self.assertEqual(m["a/one.py"], "P - one.py")
+
+    def test_colliding_basenames_are_disambiguated(self) -> None:
+        paths = ["core/__init__.py", "dashboard/__init__.py", "ui/__init__.py"]
+        m = export_components.build_name_map("P", paths)
+        self.assertEqual(len(set(m.values())), 3)
+        self.assertIn("core", m["core/__init__.py"])
+
+    def test_disambiguation_goes_deeper_when_parents_also_collide(self) -> None:
+        paths = ["pkg/mod/x.py", "vendor/pkg/mod/x.py"]
+        m = export_components.build_name_map("P", paths)
+        self.assertEqual(len(set(m.values())), 2)
+
+    def test_titles_are_wikilink_and_filename_safe(self) -> None:
+        paths = ["a/b/c/deep.py", "other/deep.py", "solo.py"]
+        for title in export_components.build_name_map("P", paths).values():
+            self.assertFalse(set(title) & set('\\/:*?"<>|'), title)
+
+
+class TestMutationClassification(unittest.TestCase):
+    """Local variables are not IO, and listing them as state misleads."""
+
+    def test_persistent_state_is_recognised(self) -> None:
+        for var, kind in (("_WARM_CACHE", "module-global"),
+                          ("MAX_RETRIES", "module-global"),
+                          ("self.model", "attribute"),
+                          ("_PROVENANCE.value", "attribute"),
+                          ("payload['model']", "container")):
+            self.assertEqual(export_components.classify_mutation(var), kind, var)
+
+    def test_locals_are_classified_as_locals(self) -> None:
+        for var in ("cfg", "body", "candidate", "n", "resultSet"):
+            self.assertEqual(export_components.classify_mutation(var), "local", var)
+
+
+class TestRoleDerivation(unittest.TestCase):
+    def test_entry_point_with_no_importers(self) -> None:
+        role = export_components.derive_role(True, 0, 3, False)
+        self.assertIn("entry point", role)
+
+    def test_widely_imported_is_a_shared_dependency(self) -> None:
+        self.assertIn("shared dependency",
+                      export_components.derive_role(False, 22, 4, False))
+
+    def test_tests_are_labelled_as_such_regardless_of_shape(self) -> None:
+        self.assertEqual(export_components.derive_role(True, 9, 9, True),
+                         "test suite")
 
 
 class TestNodeIdentity(unittest.TestCase):

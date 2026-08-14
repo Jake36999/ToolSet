@@ -166,8 +166,18 @@ def main() -> None:
                         "HIGH is routinely the *least* observed band.\n\n")
 
         if folder:
+            # Prefer the generated Components index where export_components has run;
+            # fall back to the project's own Index; say plainly when neither exists
+            # rather than linking a note that is not there.
+            comp = VAULT / "efforts" / "projects" / folder / f"{disp} Components.md"
+            if comp.exists():
+                tail = f" See [[{disp} Components]] — one note per file."
+            elif has_index:
+                tail = f" See [[{folder} Index]]."
+            else:
+                tail = " No index note there yet."
             body.append(f"> [!note] Project notes\n> Component-level notes for this "
-                        f"repository live in `{folder}/`.\n")
+                        f"repository live in `{folder}/`.{tail}\n")
         else:
             body.append("> [!question] No project folder\n"
                         "> This repository has no folder in `efforts/projects/`. The summary "
