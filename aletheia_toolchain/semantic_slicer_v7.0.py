@@ -26,6 +26,7 @@ v6.0 capabilities preserved:
 
 import argparse
 import ast
+import builtins
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 import hashlib
@@ -64,7 +65,10 @@ MAX_FILE_SIZE_BYTES = 1_500_000
 ENABLE_DETERMINISTIC_HASH = True
 MAX_WORKERS_DEFAULT = 8
 MAX_WORKERS_LIMIT = 32
-AST_CACHE_VERSION = "agnostic-stage4-v7"
+# Bump whenever analysis logic changes. The cache keys on file *content*, so
+# a logic change with an unchanged key silently replays the old analysis -
+# a fixed slicer produced byte-identical stale bundles until this was raised.
+AST_CACHE_VERSION = "agnostic-stage4-v7.3-classify-dynamism"
 BUNDLE_SCHEMA_VERSION = "agnostic_bundle_v7.0_phase6"
 SLICER_VERSION = "v7.0"
 
@@ -263,16 +267,48 @@ class ASTCache:
 # ============================================================================
 # POLYGLOT ANALYZER 
 # ============================================================================
+_BUILTIN_NAMES = frozenset(dir(builtins))
+
+
+def dotted_call_target(func: ast.AST) -> Optional[str]:
+    """Full dotted target of a call: `requests.get`, `self.run`, `helper`.
+
+    Recording only the final attribute (`get`) discards the one piece of evidence
+    that separates `requests.get(url)` from `payload.get(key)`. Keeping the
+    receiver is what lets side-effect inference and call resolution tell a network
+    client from a dictionary.
+    """
+    parts: List[str] = []
+    cur = func
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    elif not parts:
+        return None
+    return ".".join(reversed(parts))
+
+
 class CallVisitor(ast.NodeVisitor):
+    """Collect call targets as written.
+
+    Targets are *not* prefixed with the containing file's path. They were, and it
+    made cross-file resolution impossible: `_build_slice_dependency_graph` looked
+    the result up in an index keyed by the *defining* file, so `b.py::helper` could
+    never match `a.py::helper` and the workspace graph was silently intra-file
+    only - 0 cross-file edges out of 18,019 in the live store.
+    """
+
     def __init__(self, filename: str = "") -> None:
         self.calls: List[str] = []
         self.filename = filename
 
     def visit_Call(self, node: ast.Call) -> None:
         try:
-            prefix = f"{self.filename}::" if self.filename else ""
-            if isinstance(node.func, ast.Name): self.calls.append(f"{prefix}{node.func.id}")
-            elif isinstance(node.func, ast.Attribute): self.calls.append(f"{prefix}{node.func.attr}")
+            target = dotted_call_target(node.func)
+            if target:
+                self.calls.append(target)
         except Exception: pass
         self.generic_visit(node)
 
@@ -295,6 +331,37 @@ class ImportVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 class ASTSliceExtractor(ast.NodeVisitor):
+    # Library roots whose presence at the head of a dotted call is evidence of a
+    # particular kind of IO. Deliberately conservative: every name here means one
+    # thing, so a match is a statement rather than a guess.
+    # Roots that touch the filesystem whatever the method.
+    FS_ROOTS = {"shutil", "pathlib", "glob", "tempfile", "zipfile", "tarfile"}
+    # Roots that only touch the filesystem for particular calls. `json.dumps`
+    # serialises to a string and `os.environ.get` reads a variable - neither is
+    # file IO, and counting them made file_io jump from 126 to 608 on one repo.
+    FS_CONDITIONAL = {
+        "os": {"remove", "unlink", "mkdir", "makedirs", "rmdir", "rename",
+               "replace", "listdir", "walk", "scandir", "chmod", "stat"},
+        "json": {"dump", "load"}, "yaml": {"dump", "load", "safe_load"},
+        "pickle": {"dump", "load"}, "csv": {"reader", "writer", "DictReader",
+                                            "DictWriter"},
+        "np": {"save", "load", "savetxt", "loadtxt", "tofile", "fromfile"},
+        "numpy": {"save", "load", "savetxt", "loadtxt", "tofile", "fromfile"},
+        "pd": {"read_csv", "to_csv", "read_parquet", "to_parquet"},
+        "pandas": {"read_csv", "to_csv", "read_parquet", "to_parquet"},
+    }
+    # Methods that are file IO regardless of what they are called on.
+    FS_LEAVES = {"write_text", "write_bytes", "read_text", "read_bytes",
+                 "writelines", "readlines", "unlink", "mkdir"}
+    LOG_ROOTS = {"logging", "logger", "log", "loguru", "structlog"}
+    NET_ROOTS = {"requests", "httpx", "aiohttp", "urllib", "urllib2", "urllib3",
+                 "socket", "http", "websockets", "websocket", "boto3", "botocore",
+                 "grpc", "paramiko", "ftplib", "smtplib", "telnetlib"}
+    DB_ROOTS = {"sqlite3", "psycopg2", "psycopg", "sqlalchemy", "pymongo", "redis",
+                "asyncpg", "aiosqlite", "mysql", "pymysql", "duckdb", "chromadb"}
+    GPU_ROOTS = {"torch", "cupy", "jax", "numba", "cuda", "pycuda", "tensorflow",
+                 "tf", "triton"}
+
     def __init__(self, source_code: str, filename: str) -> None:
         self.source_lines = source_code.splitlines()
         self.filename = filename.replace("\\", "/")
@@ -343,20 +410,71 @@ class ASTSliceExtractor(ast.NodeVisitor):
                     mutations.add(self._expr_to_text(child.target))
         return sorted(mutations)
 
-    def _extract_side_effects(self, node: ast.AST, mutations: List[str], calls: List[str]) -> List[str]:
+    def _extract_side_effects(self, node: ast.AST, mutations: List[str],
+                              calls: List[str]) -> List[str]:
+        """Infer side effects from the call's *receiver*, not its method name.
+
+        Matching bare method names asserted `network_io` for every `.get()` and
+        `database_io` for every `.add()` - dict and set methods. Measured on the
+        toolset bundle, 176 of 196 network_io labels came from `.get()` and 43 of
+        44 database_io labels from `.add()`, each adding 15 points to a risk score.
+
+        A dotted target carries the evidence needed to tell them apart:
+        `requests.get` has a networking root, `payload.get` does not. Effects are
+        asserted only when the root of the call names a library known to do that
+        kind of IO, or when the call is an unambiguous builtin. This trades recall
+        for precision deliberately - an unclaimed effect is a gap, a wrong one is a
+        false statement that propagates into risk.
+        """
         effects: Set[str] = set()
-        lowered_calls = {str(c).split('::')[-1].lower() for c in calls} # handle prefixed calls
-        if mutations: effects.add("state_mutation")
-        if lowered_calls & {"open", "write", "dump", "save", "tofile"}: effects.add("file_io")
-        if lowered_calls & {"print", "logger", "info", "warning", "error", "debug"}: effects.add("logging")
-        if lowered_calls & {"request", "get", "post", "fetch", "session"}: effects.add("network_io")
-        if lowered_calls & {"execute", "commit", "query", "session", "add", "flush"}: effects.add("database_io")
-        if lowered_calls & {"cuda", "cupy", "torch", "tensor", "device"}: effects.add("hw_acceleration")
+        roots = {str(c).split(".")[0].lower() for c in calls}
+        bare = {str(c).lower() for c in calls if "." not in str(c)}
+        leaves = {str(c).rsplit(".", 1)[-1].lower() for c in calls}
+
+        if mutations:
+            effects.add("state_mutation")
+
+        # Builtins and library roots that mean one thing only.
+        pairs = {(str(c).split(".")[0].lower(), str(c).rsplit(".", 1)[-1])
+                 for c in calls if "." in str(c)}
+        if ("open" in bare
+                or roots & self.FS_ROOTS
+                or leaves & self.FS_LEAVES
+                or any(leaf in self.FS_CONDITIONAL.get(root, ())
+                       for root, leaf in pairs)):
+            effects.add("file_io")
+        if "print" in bare or roots & self.LOG_ROOTS:
+            effects.add("logging")
+        if roots & self.NET_ROOTS:
+            effects.add("network_io")
+        if roots & self.DB_ROOTS:
+            effects.add("database_io")
+        if roots & self.GPU_ROOTS:
+            effects.add("hw_acceleration")
+
+        # Receiver-named clients: `cursor.execute`, `conn.commit`, `session.query`
+        # are unambiguous even though the root is a local variable.
+        if leaves & {"execute", "executemany", "commit", "rollback"} and \
+                roots & {"cursor", "conn", "connection", "db", "session", "engine"}:
+            effects.add("database_io")
+
         return sorted(effects) if effects else ["none"]
+
+    @staticmethod
+    def _name_tokens(node_name: str) -> Set[str]:
+        """Split an identifier into its words, both snake_case and camelCase.
+
+        Classification used to test `keyword in name`, so any name merely
+        *containing* a keyword inherited its role: `latest_snapshot`,
+        `contest_results` and `fastest_path` all classified as `testing`.
+        Splitting into words first means a keyword has to be a word.
+        """
+        spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(node_name))
+        return {t for t in re.split(r"[^A-Za-z0-9]+", spaced.lower()) if t}
 
     def _classify_component(self, node_name: str) -> Dict[str, str]:
         """Slice Role Confidence Classifier."""
-        token = node_name.lower()
+        tokens = self._name_tokens(node_name)
         mapping = {
             "testing": ["test", "mock", "fixture"],
             "data_model": ["model", "dto", "schema", "entity"],
@@ -371,8 +489,12 @@ class ASTSliceExtractor(ast.NodeVisitor):
         best_match = "general_component"
         max_hits = 0
         
+        # A keyword matches a whole word, or a word that starts with it so that
+        # plurals and agent nouns still land (`services`, `verifier`, `models`).
+        # It no longer matches a word that merely contains it.
         for c_type, keywords in mapping.items():
-            hits = sum(1 for k in keywords if k in token)
+            hits = sum(1 for k in keywords
+                       if any(t == k or t.startswith(k) for t in tokens))
             if hits > max_hits:
                 max_hits = hits
                 best_match = c_type
@@ -396,12 +518,23 @@ class ASTSliceExtractor(ast.NodeVisitor):
             calls = sorted(set(cv.calls))
             mutations = self._extract_mutations(node)
             
-            # Uncertainty Tracking (eval, exec, getattr, runtime imports)
-            lowered_calls = {str(c).split('::')[-1].lower() for c in calls}
-            if lowered_calls & {"eval", "exec", "getattr", "setattr", "import_module", "__import__"}:
+            # Uncertainty Tracking (eval, exec, getattr, runtime imports).
+            # Match on the final identifier so `importlib.import_module` counts.
+            # Count occurrences, not slices. `uncertainties` previously held one
+            # entry per slice containing *any* dynamism, so a file where one
+            # function used eval, exec and getattr scored better than a file where
+            # two functions each used one - more dynamism reading as more
+            # trustworthy. `cv.calls` is used rather than `calls` because the
+            # latter is deduplicated and would flatten three eval() calls to one.
+            dynamic_names = {"eval", "exec", "getattr", "setattr",
+                             "import_module", "__import__"}
+            occurrences = sum(1 for c in cv.calls
+                              if str(c).rsplit('.', 1)[-1].lower() in dynamic_names)
+            if occurrences:
                 self.uncertainties.append({
                     "type": "dynamic_behavior",
                     "slice": str(node_name),
+                    "count": occurrences,
                     "detail": "eval/exec/getattr/import"
                 })
             
@@ -445,9 +578,9 @@ class ASTSliceExtractor(ast.NodeVisitor):
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None: self._process_slice(node, "function")
     def visit_Call(self, node: ast.Call) -> None:
         try:
-            prefix = f"{self.filename}::"
-            if isinstance(node.func, ast.Name): self.call_graph.append(f"{prefix}{node.func.id}")
-            elif isinstance(node.func, ast.Attribute): self.call_graph.append(f"{prefix}{node.func.attr}")
+            target = dotted_call_target(node.func)
+            if target:
+                self.call_graph.append(target)
         except Exception: pass
         self.generic_visit(node)
 
@@ -642,26 +775,141 @@ class WorkspacePackager:
             
         return allowed_names
 
-    def _build_slice_dependency_graph(self) -> Dict[str, List[str]]:
-        name_to_slice_ids: Dict[str, List[str]] = {}
+    def _module_to_path_index(self) -> Dict[str, List[str]]:
+        """Index every file by the dotted module names that could address it.
+
+        Maps to a *list*, not a single path. A workspace routinely contains several
+        files with the same module name - this one has two `config.py` - and keeping
+        only the first meant `config.load_repos()` in one package resolved against a
+        different package's `config` and then failed. The caller's own location
+        breaks the tie at lookup time.
+        """
+        index: Dict[str, List[str]] = {}
         for f in self.files_registry:
+            path = str(f.get("path") or "").replace("\\", "/")
+            if not path.endswith(".py"):
+                continue
+            stem = path[:-3]
+            if stem.endswith("/__init__"):
+                stem = stem[: -len("/__init__")]
+            parts = [p for p in stem.split("/") if p]
+            # Register every suffix, so `orchestrator.memory` matches a file at
+            # backend/python-daemon/orchestrator/memory.py as well as at the root.
+            for i in range(len(parts)):
+                index.setdefault(".".join(parts[i:]), []).append(path)
+        return index
+
+    @staticmethod
+    def _nearest(caller_path: str, candidates: List[str]) -> List[str]:
+        """Order candidate files by how much of their directory they share with
+        the caller, so a relative import resolves to the sibling it means."""
+        caller_dirs = str(caller_path).replace("\\", "/").split("/")[:-1]
+
+        def shared(path: str) -> int:
+            parts = path.split("/")[:-1]
+            n = 0
+            for a, b in zip(caller_dirs, parts):
+                if a != b:
+                    break
+                n += 1
+            return n
+
+        return sorted(candidates, key=lambda p: (-shared(p), len(p)))
+
+    def _build_slice_dependency_graph(self) -> Dict[str, List[str]]:
+        """Resolve calls to the slices they actually reach.
+
+        Previously the call target carried the *calling* file's path while the
+        index was keyed by the *defining* file's, so nothing outside a single file
+        could ever match: the live store held 0 cross-file edges out of 18,019 and
+        execution flow could not leave a file.
+
+        Resolution now runs most-specific first, and stops at the first tier that
+        answers. The ordering matters more than any single rule - a same-file
+        definition beats an imported one, an imported one beats a workspace-wide
+        guess, and a name defined in several unrelated files resolves to nothing
+        rather than to all of them. Linking every candidate would turn one call to
+        `run` into an edge against every `run` in seven repositories, which is a
+        different kind of wrong from missing the edge.
+        """
+        by_file: Dict[str, Dict[str, str]] = {}
+        global_name: Dict[str, List[str]] = {}
+        for f in self.files_registry:
+            path = str(f.get("path") or "")
+            slot = by_file.setdefault(path, {})
             for s in (f.get("summary") or {}).get("slices", []):
                 name = str(s.get("name", "")).lower()
-                if name: 
-                    # Store by fully qualified and raw name to support context-aware calls
-                    fq_name = f"{f.get('path')}::{name}"
-                    name_to_slice_ids.setdefault(name, []).append(s.get("slice_id"))
-                    name_to_slice_ids.setdefault(fq_name, []).append(s.get("slice_id"))
+                sid = s.get("slice_id")
+                if not name or not sid:
+                    continue
+                slot.setdefault(name, sid)
+                global_name.setdefault(name, []).append(sid)
+
+        mod_index = self._module_to_path_index()
+
+        def resolve(caller_path: str, imports: List[str], call: str) -> Optional[str]:
+            # Tolerate the pre-7.1 `some/file.py::name` form. Bundles are cached
+            # artefacts and can outlive a format change; splitting that on "." would
+            # otherwise take `py::name` as the leaf and match nothing at all.
+            text = str(call)
+            if "::" in text:
+                text = text.rsplit("::", 1)[-1]
+            leaf = text.rsplit(".", 1)[-1].lower()
+            root = text.split(".", 1)[0].lower()
+            if not leaf:
+                return None
+
+            # 1. Defined in the calling file.
+            hit = by_file.get(caller_path, {}).get(leaf)
+            if hit:
+                return hit
+
+            # 2. Reachable through an import this file actually makes. Both forms
+            #    matter: `from x import leaf` names the symbol directly, while
+            #    `import x` + `x.leaf()` names it through the receiver.
+            for imp in imports:
+                low = str(imp).lower()
+                mod: Optional[str] = None
+                if low.endswith("." + leaf):
+                    mod = low[: -(len(leaf) + 1)]
+                elif root != leaf and (low == root or low.endswith("." + root)):
+                    mod = low
+                if mod:
+                    for target_path in self._nearest(caller_path,
+                                                     mod_index.get(mod, [])):
+                        hit = by_file.get(target_path, {}).get(leaf)
+                        if hit:
+                            return hit
+
+            # 3. Last resort, and deliberately narrow: a *bare* call to a name
+            #    defined in exactly one file anywhere.
+            #
+            #    Restricted to bare calls because the leaf of a dotted call is an
+            #    attribute on an object whose type is unknown. Allowing those
+            #    resolved `con.close()` to a TierStoreBuilder method and `set()` to
+            #    a shadowing definition - edges that look plausible in a graph and
+            #    are simply false. Builtins are excluded for the same reason: a
+            #    workspace that happens to define `set` once should not capture
+            #    every `set()` call in it.
+            if "." in text or leaf in _BUILTIN_NAMES:
+                return None
+            candidates = set(global_name.get(leaf, []))
+            if len(candidates) == 1:
+                return next(iter(candidates))
+            return None
 
         graph: Dict[str, List[str]] = {}
         for f in self.files_registry:
-            for s in (f.get("summary") or {}).get("slices", []):
+            summary = f.get("summary") or {}
+            path = str(f.get("path") or "")
+            imports = summary.get("import_graph", []) or []
+            for s in summary.get("slices", []):
                 sid = s.get("slice_id")
                 targets = set()
                 for called in s.get("calls", []):
-                    search_key = str(called).lower()
-                    for target_sid in name_to_slice_ids.get(search_key, []):
-                        if target_sid != sid: targets.add(target_sid)
+                    target = resolve(path, imports, called)
+                    if target and target != sid:
+                        targets.add(target)
                 graph[sid] = sorted(targets)
         return graph
 
@@ -779,8 +1027,13 @@ class WorkspacePackager:
                 confidence = "MEDIUM"
                 entry_candidates = [s.get("slice_id") for s in summary.get("slices", []) if s.get("type") in {"function", "async_function"}]
                 
+            # Sum occurrences so confidence falls monotonically with how much the
+            # parser could not resolve, wherever that dynamism happens to sit.
+            # `count` is absent on records written before v7.3; treat those as 1.
             uncerts = summary.get("uncertainties", [])
-            dynamic_count = sum(1 for u in uncerts if isinstance(u, dict) and u.get("type") == "dynamic_behavior")
+            dynamic_count = sum(int(u.get("count", 1)) for u in uncerts
+                                if isinstance(u, dict)
+                                and u.get("type") == "dynamic_behavior")
             if dynamic_count >= 2:
                 confidence = "LOW"
             elif dynamic_count == 1 and confidence == "HIGH":

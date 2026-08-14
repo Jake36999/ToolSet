@@ -236,6 +236,18 @@ def main() -> None:
             if up["observed"] == 0:
                 print("   WARNING: zero observed - treat as a path-mapping fault "
                       "until proven otherwise, not as evidence nothing ran.", flush=True)
+            # Record the outcome on the repo row. A red suite still executes code,
+            # so its coverage is a floor rather than nothing - `traced_partial`
+            # says exactly that, and keeps it distinct from a clean run.
+            status = "traced" if res.get("returncode") == 0 else "traced_partial"
+            tail = " | ".join(res.get("tail", []))[:200]
+            note = (f"{res.get('files_covered', 0)} files covered in "
+                    f"{res.get('elapsed_s')}s. {tail}")
+            con = sqlite3.connect(STORE / "store.sqlite")
+            con.execute("UPDATE repos SET trace_status=?, trace_note=? WHERE repo=?",
+                        (status, note, slug))
+            con.commit()
+            con.close()
         report.append(res)
     (OUT / "runtime_trace_summary.json").write_text(
         json.dumps(report, indent=2), encoding="utf-8")

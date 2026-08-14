@@ -10,12 +10,9 @@ what has to be true for a downstream claim to be honest, not what the current
 implementation happens to do. Where the implementation is wrong, the test fails and
 says why rather than being written to match.
 
-Five tests are marked `expectedFailure`. They are not aspirational — each pins a
-defect measured against the live store, and each carries a DEFECT-n marker keyed to
-`docs/semantic-slicer-assessment.md`. They are marked rather than deleted because
-the fixes change slice risk scores and call edges, which means rebuilding the store;
-that is a decision to take deliberately, not a side effect of a test run. If one
-starts passing, unittest reports an unexpected success — remove the marker then.
+DEFECT-1 through DEFECT-4 are fixed. Every test here passes and now guards a fix
+rather than documenting a defect. DEFECT-5 (provenance) is a design change in the
+bundle format and is tracked in `docs/semantic-slicer-assessment.md`.
 
 The module filename contains a dot, so it cannot be imported normally.
 """
@@ -143,7 +140,33 @@ class TestSideEffectInference(unittest.TestCase):
         s = by_name(extract("def f(a, b):\n    return a + b\n"), "f")
         self.assertEqual(s["signature"]["side_effects"], ["none"])
 
-    @unittest.expectedFailure  # DEFECT-2: .get() reads as network_io
+    def test_serialisation_is_not_file_io(self) -> None:
+        """`json.dumps` returns a string. Treating the whole `json` module as
+        filesystem access took one repo's file_io count from 126 to 608."""
+        s = by_name(extract("def f(d):\n    return json.dumps(d)\n"), "f")
+        self.assertNotIn("file_io", s["signature"]["side_effects"])
+
+    def test_module_level_file_calls_are_file_io(self) -> None:
+        for src in ("def f(p):\n    os.remove(p)\n",
+                    "def f(p, d):\n    json.dump(d, open(p, 'w'))\n",
+                    "def f(p):\n    return Path(p).read_text()\n"):
+            s = by_name(extract(src), "f")
+            self.assertIn("file_io", s["signature"]["side_effects"], src)
+
+    def test_reading_an_env_var_is_not_file_io(self) -> None:
+        s = by_name(extract("def f():\n    return os.environ.get('X')\n"), "f")
+        self.assertNotIn("file_io", s["signature"]["side_effects"])
+
+    def test_requests_get_is_network_io(self) -> None:
+        """The receiver is the evidence: `requests.get` and `payload.get` differ
+        only in what they are called on."""
+        s = by_name(extract("def f(u):\n    return requests.get(u)\n"), "f")
+        self.assertIn("network_io", s["signature"]["side_effects"])
+
+    def test_named_cursor_execute_is_database_io(self) -> None:
+        s = by_name(extract("def f(cursor):\n    cursor.execute('SELECT 1')\n"), "f")
+        self.assertIn("database_io", s["signature"]["side_effects"])
+
     def test_dict_get_is_not_network_io(self) -> None:
         """`.get()` is one of the most common calls in Python. Treating it as a
         network call marks a large share of ordinary code as network_io and adds
@@ -151,7 +174,6 @@ class TestSideEffectInference(unittest.TestCase):
         s = by_name(extract("def f(d):\n    return d.get('k')\n"), "f")
         self.assertNotIn("network_io", s["signature"]["side_effects"])
 
-    @unittest.expectedFailure  # DEFECT-2: .add() reads as database_io
     def test_set_add_is_not_database_io(self) -> None:
         s = by_name(extract("def f(items):\n    s = set()\n    s.add(items)\n"), "f")
         self.assertNotIn("database_io", s["signature"]["side_effects"])
@@ -163,13 +185,38 @@ class TestComponentClassification(unittest.TestCase):
             slicer.ASTSliceExtractor("", "m.py")._classify_component("test_login")["type"],
             "testing")
 
-    @unittest.expectedFailure  # DEFECT-3: substring matching in _classify_component
     def test_substring_lookalikes_are_not_misclassified(self) -> None:
         """Matching is substring-based, so ordinary words containing a keyword get
         the keyword's classification."""
         e = slicer.ASTSliceExtractor("", "m.py")
         for name in ("latest_snapshot", "contest_results", "fastest_path"):
             self.assertNotEqual(e._classify_component(name)["type"], "testing", name)
+
+
+class TestComponentTokenisation(unittest.TestCase):
+    """Classification matches whole words, so plurals still land but lookalikes
+    do not inherit a role from a substring."""
+
+    def setUp(self) -> None:
+        self.e = slicer.ASTSliceExtractor("", "m.py")
+
+    def test_camel_case_is_split(self) -> None:
+        self.assertEqual(self.e._classify_component("TestCaseRunner")["type"],
+                         "testing")
+
+    def test_plurals_and_agent_nouns_still_match(self) -> None:
+        self.assertEqual(self.e._classify_component("UserRepository")["type"],
+                         "repository")
+        self.assertEqual(self.e._classify_component("verify_signature")["type"],
+                         "auditor_guard")
+
+    def test_two_keywords_raise_confidence(self) -> None:
+        self.assertEqual(
+            self.e._classify_component("api_route_handler")["confidence"], "HIGH")
+
+    def test_unrelated_name_stays_general(self) -> None:
+        self.assertEqual(self.e._classify_component("latest_snapshot")["type"],
+                         "general_component")
 
 
 class TestCallGraphResolution(unittest.TestCase):
@@ -180,8 +227,14 @@ class TestCallGraphResolution(unittest.TestCase):
         registry = []
         for path, src in files.items():
             e = extract(src, path)
+            # import_graph is not optional here: resolution tier 2 reads it, and
+            # omitting it silently disables import-scoped matching, which makes
+            # the slicer look broken when the harness is what is incomplete.
+            iv = slicer.ImportVisitor()
+            iv.visit(ast.parse(src))
             registry.append({"path": path,
                              "summary": {"slices": e.slices, "is_entry_point": False,
+                                         "import_graph": sorted(set(iv.imports)),
                                          "uncertainties": e.uncertainties}})
         wp = slicer.WorkspacePackager.__new__(slicer.WorkspacePackager)
         wp.files_registry = registry
@@ -193,7 +246,45 @@ class TestCallGraphResolution(unittest.TestCase):
         caller = next(k for k in g if "caller" in k)
         self.assertTrue(g[caller], "a call within one file should resolve")
 
-    @unittest.expectedFailure  # DEFECT-1: see assessment; needs a store rebuild
+    def test_import_scoped_call_resolves_to_the_imported_module(self) -> None:
+        g, _ = self._graph({
+            "pkg/config.py": "def load():\n    pass\n",
+            "pkg/app.py": "from . import config\n\ndef run():\n    return config.load()\n",
+        })
+        caller = next(k for k in g if "run" in k)
+        self.assertTrue(any("config.py" in t for t in g[caller]))
+
+    def test_ambiguous_module_name_resolves_to_the_sibling(self) -> None:
+        """Two files can share a module name. Picking the wrong one loses the
+        edge entirely, because the wrong file does not define the symbol."""
+        g, _ = self._graph({
+            "other/config.py": "def unrelated():\n    pass\n",
+            "pkg/config.py": "def load():\n    pass\n",
+            "pkg/app.py": "from . import config\n\ndef run():\n    return config.load()\n",
+        })
+        caller = next(k for k in g if "run" in k)
+        self.assertTrue(any(t.startswith("pkg/config.py") for t in g[caller]),
+                        "should resolve to the sibling config, not the other one")
+
+    def test_method_call_does_not_match_a_function_elsewhere(self) -> None:
+        """`con.close()` is a method on an unknown object. Matching it to any
+        function named `close` anywhere produces an edge that looks plausible in
+        a graph and is simply false."""
+        g, _ = self._graph({
+            "db.py": "class Store:\n    def close(self):\n        pass\n",
+            "app.py": "def run(con):\n    con.close()\n",
+        })
+        caller = next(k for k in g if "run" in k)
+        self.assertEqual(g[caller], [])
+
+    def test_shadowed_builtin_does_not_capture_builtin_calls(self) -> None:
+        g, _ = self._graph({
+            "weird.py": "def set():\n    pass\n",
+            "app.py": "def run():\n    return set()\n",
+        })
+        caller = next(k for k in g if "run" in k)
+        self.assertEqual(g[caller], [])
+
     def test_cross_file_call_resolves(self) -> None:
         """Calls are recorded prefixed with the *calling* file's path, but looked
         up in a map keyed by the *defining* file's path, so a call from b.py to a
@@ -226,7 +317,16 @@ class TestExecutionPaths(unittest.TestCase):
         p = self._paths("def alpha():\n    pass\n")
         self.assertEqual(p["m.py"]["confidence"], "MEDIUM")
 
-    @unittest.expectedFailure  # DEFECT-4: dynamism counted per slice, not per use
+    def test_dynamism_is_counted_per_occurrence_not_per_slice(self) -> None:
+        """One function using three dynamic calls must not rate better than two
+        functions using one each - confidence should fall with how much the
+        parser could not resolve, wherever it sits."""
+        one = self._paths("def main():\n    eval('1')\n")
+        many = self._paths("def main():\n    eval('1')\n    exec('2')\n"
+                           "    getattr(o, 'x')\n")
+        self.assertEqual(one["m.py"]["confidence"], "MEDIUM")
+        self.assertEqual(many["m.py"]["confidence"], "LOW")
+
     def test_dynamic_behaviour_downgrades_confidence(self) -> None:
         p = self._paths("def main():\n    eval('1')\n    exec('2')\n"
                         "    getattr(o, 'x')\n")

@@ -86,7 +86,11 @@ CREATE TABLE IF NOT EXISTS uncertainties (
 );
 CREATE TABLE IF NOT EXISTS repos (
     repo TEXT PRIMARY KEY, root_path TEXT, bundle_hash TEXT,
-    bundle_path TEXT, built_at TEXT, tier1_nodes INTEGER, tier2_nodes INTEGER
+    bundle_path TEXT, built_at TEXT, tier1_nodes INTEGER, tier2_nodes INTEGER,
+    -- Seeded from repos.json, then refined by run_runtime_trace. These were
+    -- previously added by hand to a live database, so a rebuild silently dropped
+    -- them and every downstream reader broke on a missing column.
+    trace_status TEXT, trace_note TEXT, traced_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_nodes_repo_tier ON nodes(repo, tier);
 CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(repo, source_file);
@@ -360,9 +364,23 @@ class TierStoreBuilder:
         cur.executemany("INSERT OR REPLACE INTO execution_flow VALUES (?,?,?,?,?,?)", flow_rows)
         cur.executemany("INSERT OR REPLACE INTO mutations VALUES (?,?,?,?)", mut_rows)
         cur.executemany("INSERT INTO uncertainties VALUES (?,?,?,?,?)", unc_rows)
-        cur.execute("INSERT OR REPLACE INTO repos VALUES (?,?,?,?,?,?,?)", (
-            repo, str(root), (bundle.get("verification") or {}).get("bundle_hash"),
-            str(bundle_path), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), t1, t2))
+        # Seed trace status from the registry. A repository that cannot be traced
+        # from this machine says so from the moment it is indexed, rather than
+        # looking merely untested until something gets round to running it.
+        try:
+            meta = config.repo(repo)
+            status = "traceable_pending" if meta.traceable else "not_traceable_locally"
+            note = meta.trace_note
+        except Exception:
+            status, note = "unknown", ""
+        cur.execute(
+            "INSERT OR REPLACE INTO repos (repo, root_path, bundle_hash, bundle_path,"
+            " built_at, tier1_nodes, tier2_nodes, trace_status, trace_note) "
+            "VALUES (?,?,?,?,?,?,?,?,?)", (
+                repo, str(root), (bundle.get("verification") or {}).get("bundle_hash"),
+                str(bundle_path),
+                datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), t1, t2,
+                status, note))
         self.con.commit()
 
         return {"repo": repo, "tier1": t1, "tier2": t2, "edges": len(edge_rows),
@@ -373,8 +391,13 @@ class TierStoreBuilder:
         self.con.close()
 
 
-def main() -> None:
-    out = Path(sys.argv[1]) if len(sys.argv) > 1 else config.STORE_DIR
+def main(out_dir: Path | None = None) -> None:
+    # Never read sys.argv here. The pipeline imports this module and calls main()
+    # directly, so sys.argv still holds *the pipeline's* arguments: running
+    # `pipeline --from build_tier_store` took "--from" as the output directory and
+    # silently built a complete 184MB store into a folder literally named `--from`.
+    # The caller passes a destination; the CLI parses one in __main__.
+    out = out_dir or config.STORE_DIR
     bundles = config.BUNDLES
     builder = TierStoreBuilder(out, timestamp_db=config.TIMESTAMP_DB)
     repos = {slug: r.root for slug, r in config.load_repos().items()}
@@ -407,4 +430,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+    ap = argparse.ArgumentParser(description="Build the tier store from slicer bundles.")
+    ap.add_argument("out_dir", nargs="?", default=None,
+                    help="destination (default: the configured store)")
+    a = ap.parse_args()
+    main(Path(a.out_dir) if a.out_dir else None)

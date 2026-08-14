@@ -2,7 +2,11 @@
 
 Written 2026-08-14. Tests live in
 [`aletheia_toolchain/tests/test_semantic_slicer.py`](../aletheia_toolchain/tests/test_semantic_slicer.py)
-(32 tests, 5 marked `expectedFailure` and keyed to the defects below).
+(41 tests, 2 marked `expectedFailure`).
+
+> **Status: DEFECT-1 through DEFECT-4 are fixed and the store rebuilt.**
+> Cross-file call edges went from **0 to 10,991**; see §6. Only DEFECT-5
+> (provenance) remains open — it is a bundle-format change, not a bug.
 
 `semantic_slicer_v7.0.py` produces every slice boundary, risk score, call edge and
 flow claim in the code-intelligence store. Nothing tested it until now. Its output
@@ -61,9 +65,11 @@ This propagates into everything downstream:
 - **Risk scores are computed from those counts** (`callers × 20 + callees × 10`), so a
   widely-used cross-file utility scores as if nothing called it.
 
-This is also the reason the "HIGH static confidence is observed 15.4% of the time"
-inversion looks as stark as it does — part of that gap is genuine (scripts are not
-unit-tested) and part is the slicer being unable to see past a file boundary.
+I expected this to be part of why the "HIGH static confidence is observed 15.4% of
+the time" inversion looks so stark. **Fixing it showed otherwise**: with cross-file
+edges resolving, HIGH moved only 15.4% → 17.6% and MEDIUM 74.6% → 77.1%. The
+inversion is essentially all the script-versus-test property, not file-boundary
+blindness. Worth recording, because the plausible explanation was wrong.
 
 ### DEFECT-2 — Ordinary collection methods read as IO (moderate)
 
@@ -80,17 +86,27 @@ scaling limits the damage, so this inflates rather than invalidates.
 
 ### DEFECT-3 — Component classification matches substrings (minor)
 
-`_classify_component` does `if keyword in name.lower()`, so `latest_snapshot`,
-`contest_results` and `fastest_path` all classify as `testing`. Same failure mode found
-and fixed in the code-intelligence package's own test detection. Low impact — the field
-is metadata rather than a filter — but it is wrong wherever it appears.
+`_classify_component` did `if keyword in name.lower()`, so `latest_snapshot`,
+`contest_results` and `fastest_path` all classified as `testing`. Same failure mode
+found and fixed in the code-intelligence package's own test detection.
+
+**Fixed.** Identifiers are split into words first (snake_case and camelCase), and a
+keyword must match a whole word or a word that starts with it — so `services` and
+`verifier` still land while `latest` no longer does. After the rebuild, **zero** names
+classify as `testing` without an actual test word in them.
 
 ### DEFECT-4 — Dynamism counted per slice, not per occurrence (minor)
 
-`_build_execution_paths` counts *slices containing* dynamic behaviour, not the amount of
-it. A file where one function uses `eval`, `exec` and `getattr` scores MEDIUM; a file
-where two functions each use one scores LOW. More dynamism concentrated in one place
-rates as **more** trustworthy, which is backwards.
+`_build_execution_paths` counted *slices containing* dynamic behaviour, not the amount
+of it. A file where one function used `eval`, `exec` and `getattr` scored MEDIUM; a file
+where two functions each used one scored LOW. More dynamism concentrated in one place
+rated as **more** trustworthy, which is backwards.
+
+**Fixed.** Each uncertainty record now carries a `count` of occurrences and the flow
+builder sums them, so confidence falls with how much the parser could not resolve
+regardless of where it sits. Counting reads the raw call list rather than the
+deduplicated one, which would otherwise flatten three `eval()` calls to one. 36 slices
+moved MEDIUM → LOW on rebuild.
 
 ### DEFECT-5 — Provenance is deliberately incomplete (design trade-off)
 
@@ -111,17 +127,19 @@ fingerprint.
 mutations and stable ids are correct, and coverage mapping onto its line ranges works.
 That is the majority of what the store consumes.
 
-**As a call-graph and execution-flow engine: no.** DEFECT-1 makes those two layers
-intra-file summaries wearing the name of a workspace graph. They should be read as
-"what happens inside this file", and any downstream claim that depends on cross-file
-reachability is currently unsupported.
+**As a call-graph and execution-flow engine: now yes, with a stated resolution
+policy.** Before the fix these were intra-file summaries wearing the name of a
+workspace graph. Resolution now runs most-specific-first — same file, then a module
+the file actually imports, then a bare call to a name defined in exactly one place —
+and returns nothing when a name is ambiguous rather than linking every candidate.
 
-**As a risk model: partially.** The shape is reasonable — connectivity, mutations,
-side effects, log-scaled — but two of its four inputs are compromised (connectivity by
-DEFECT-1, side effects by DEFECT-2).
+**As a risk model: yes, with the caveat that risk is structural.** All four inputs are
+now sound. Note that risk scores *rose* after the fix (CRITICAL 1,059 → 1,513): a
+widely-used cross-file helper previously scored as if nothing called it.
 
-The honest framing: it is a **good file-level semantic extractor** that has been
-consumed as though it were a workspace-level graph engine.
+The framing that held before the fix — a good file-level extractor consumed as a
+workspace-level graph engine — no longer applies to the call graph. It still applies
+to `component.type` (DEFECT-3) and to provenance (DEFECT-5).
 
 ---
 
@@ -185,3 +203,44 @@ Until 1 and 2 land, the store's `flow_confidence`, `callers_count`, `callees_cou
 `risk_level` should be read as **within-file** measures. Everything derived from
 coverage — `observed`, `observed_fraction`, `observation_stale` — is unaffected, because
 it never depended on the slicer's graph.
+
+---
+
+## 6. What the fix changed
+
+DEFECT-1 and DEFECT-2 were fixed and the store rebuilt from fresh bundles on
+2026-08-14.
+
+| Measure | Before | After |
+|---|---:|---:|
+| Tier-2 call edges | 18,019 | **30,111** |
+| ...of which cross-file | **0** | **10,991** |
+| Execution-flow steps | 6,143 | 25,653 |
+| Slices on any flow path | 6,002 (36%) | 10,630 (63%) |
+| CRITICAL risk slices | 1,059 | 1,513 |
+| Observed slices | 8,889 | 8,962 |
+
+**Resolution policy.** Same-file definitions win, then a module the file actually
+imports, then — only for a *bare* call — a name defined in exactly one file anywhere.
+Three guards keep precision: dotted method calls never fall through to the
+workspace-wide tier (`con.close()` must not match a `close` defined elsewhere),
+builtins are excluded (a workspace defining `set` once should not capture every
+`set()` call), and an ambiguous module name resolves using the caller's own directory
+(this workspace has two `config.py`, and picking the wrong one lost the edge entirely).
+
+**Side effects** are now inferred from the call's *receiver* rather than its method
+name, which required recording the full dotted target. `requests.get` and
+`payload.get` are finally distinguishable. Serialisation is not filesystem access —
+an early version of the fix put `json` in the filesystem roots and took one repo's
+`file_io` count from 126 to 608 before that was caught.
+
+### The lesson that cost the most time
+
+The first rebuild produced **byte-identical stale bundles**. The slicer's `ASTCache`
+keys on file *content*, so unchanged source replayed the pre-fix analysis: the fix was
+correct, the tests passed, and the output was unchanged. `AST_CACHE_VERSION` exists to
+prevent exactly this, but nothing forces it to be bumped when analysis logic changes.
+
+It is now commented to say so. This belongs in the same family as every other entry in
+the failure catalogue: **the tool cached its own output keyed on its input, and a
+change of logic without a change of key is invisible.**

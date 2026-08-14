@@ -130,6 +130,9 @@ def main() -> None:
     for repo in repos:
         rows = con.execute("""SELECT node_id, tier, kind, json_path, source_file, label,
                               COALESCE(observed,0) observed, observed_fraction, risk_level,
+                              COALESCE(observation_stale,0) observation_stale,
+                              COALESCE(is_test,0) is_test, COALESCE(is_dupe,0) is_dupe,
+                              COALESCE(in_worktree,0) in_worktree,
                               flow_confidence, is_entry_point, best_date
                               FROM nodes WHERE repo=?""", (repo,)).fetchall()
         coll = client.get_or_create_collection(
@@ -202,6 +205,15 @@ def main() -> None:
                     "observed": int(r["observed"] or 0),
                     "observed_fraction": float(r["observed_fraction"] or 0.0),
                     "risk_level": str(r["risk_level"] or ""),
+                    # Every filterable fact is written here, not left to a later
+                    # step. staleness/tag_nodes also sync into Chroma, but if
+                    # either ran before this collection existed the field would be
+                    # absent - and Chroma treats an absent key as non-matching, so
+                    # the filter returns nothing rather than everything.
+                    "observation_stale": int(r["observation_stale"] or 0),
+                    "is_test": int(r["is_test"] or 0),
+                    "is_dupe": int(r["is_dupe"] or 0),
+                    "in_worktree": int(r["in_worktree"] or 0),
                     "flow_confidence": str(r["flow_confidence"] or ""),
                     "is_entry_point": int(r["is_entry_point"] or 0),
                     "best_date": str(r["best_date"] or ""),
