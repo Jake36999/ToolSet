@@ -57,6 +57,14 @@ WATCHER = TOOLCHAIN / "runtime_end_watcher.py"
 
 VAULT_PROJECTS = VAULT / "efforts" / "projects"
 VAULT_HUB = VAULT_PROJECTS / "Code Intelligence"
+# The vault holds finished, human-readable summaries and nothing else. Anything a
+# workflow needs to keep beside them - run manifests, sidecar JSON, caches - goes
+# in a dot-prefixed folder, which Obsidian hides from its file tree and search.
+# Following the convention the vault already uses (.System, .ocr-cache).
+VAULT_SIDECAR = VAULT_HUB / ".exports"
+# Files a vault audit should never flag: Obsidian's own config and any existing
+# hidden folder are already invisible by the same rule.
+VAULT_ALLOWED_SUFFIXES = {".md"}
 
 EMBED_URL = os.environ.get("ALETHEIA_CI_EMBED_URL", "http://localhost:1234/v1/embeddings")
 EMBED_MODEL = os.environ.get(
@@ -75,6 +83,7 @@ class Repo:
     display: str
     vault_folder: str | None
     traceable: bool
+    legacy: bool
     test_dir: str
     test_root: Path
     pytest_serial: bool
@@ -121,6 +130,10 @@ def load_repos(path: str | None = None) -> dict[str, Repo]:
             display=display,
             vault_folder=d.get("vault_folder"),
             traceable=bool(d.get("traceable", True)),
+            # Legacy repositories stay indexed and searchable - the history is
+            # the point - but are excluded from work that implies ongoing
+            # investment: re-tracing, vault authoring, remediation lists.
+            legacy=bool(d.get("legacy", False)),
             test_dir=d.get("test_dir", "tests"),
             test_root=Path(d["test_root"]) if d.get("test_root") else root,
             pytest_serial=bool(d.get("pytest_serial", False)),
@@ -136,8 +149,14 @@ def repo(slug: str) -> Repo:
     return repos[slug]
 
 
-def traceable_repos() -> dict[str, Repo]:
-    return {s: r for s, r in load_repos().items() if r.traceable}
+def traceable_repos(include_legacy: bool = True) -> dict[str, Repo]:
+    return {s: r for s, r in load_repos().items()
+            if r.traceable and (include_legacy or not r.legacy)}
+
+
+def active_repos() -> dict[str, Repo]:
+    """Repositories still under development - excludes legacy."""
+    return {s: r for s, r in load_repos().items() if not r.legacy}
 
 
 def collection_name(slug: str) -> str:

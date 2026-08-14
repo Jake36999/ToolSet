@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
 from code_intelligence import build_tier_store as bts
-from code_intelligence import config, tag_nodes
+from code_intelligence import config, tag_nodes, vault_audit
 
 
 def _registry(repos: dict) -> str:
@@ -153,6 +155,122 @@ class TestDuplicateDetection(unittest.TestCase):
         flags = tag_nodes.compute_flags(rows)
         self.assertEqual(set(flags["n"]),
                          {"is_test", "is_dupe", "in_worktree", "canonical_of"})
+
+
+class TestStaleness(unittest.TestCase):
+    """Freshness comparison across the two date formats the store actually holds.
+
+    `traced_at` is written with a trailing Z and `best_date` without one. Both are
+    UTC (checked against file mtimes), and lexicographic ordering happens to be
+    correct across that difference — but only by luck, so the comparison normalises
+    and these pin the behaviour either way.
+    """
+
+    def _stale(self, best_date: str | None, traced_at: str, observed: int = 1) -> int:
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE nodes (node_id TEXT, observed INT, best_date TEXT, "
+                    "observation_stale INT DEFAULT 0)")
+        con.execute("INSERT INTO nodes (node_id, observed, best_date) VALUES ('n',?,?)",
+                    (observed, best_date))
+        con.execute("""UPDATE nodes SET observation_stale =
+                         CASE WHEN observed=1 AND best_date IS NOT NULL
+                                   AND RTRIM(best_date,'Z') > RTRIM(?,'Z')
+                              THEN 1 ELSE 0 END""", (traced_at,))
+        got = con.execute("SELECT observation_stale FROM nodes").fetchone()[0]
+        con.close()
+        return got
+
+    def test_file_changed_after_trace_is_stale(self) -> None:
+        self.assertEqual(self._stale("2026-08-14T09:00:00", "2026-08-13T20:02:39Z"), 1)
+
+    def test_file_older_than_trace_is_fresh(self) -> None:
+        self.assertEqual(self._stale("2026-01-01T00:00:00", "2026-08-13T20:02:39Z"), 0)
+
+    def test_trailing_z_does_not_invert_the_comparison(self) -> None:
+        """One second after the trace is stale, one second before is not — the
+        Z suffix must not decide it."""
+        self.assertEqual(self._stale("2026-08-13T20:02:40", "2026-08-13T20:02:39Z"), 1)
+        self.assertEqual(self._stale("2026-08-13T20:02:38", "2026-08-13T20:02:39Z"), 0)
+
+    def test_undated_node_is_never_stale(self) -> None:
+        """Absence of a date is not evidence of expiry; guessing would
+        manufacture a signal out of missing data."""
+        self.assertEqual(self._stale(None, "2026-08-13T20:02:39Z"), 0)
+
+    def test_unobserved_node_is_never_stale(self) -> None:
+        """Stale means the evidence expired, which needs a re-trace. Unobserved
+        means the suite never reached it, which needs a test. Never conflate."""
+        self.assertEqual(self._stale("2026-08-14T09:00:00", "2026-08-13T20:02:39Z",
+                                     observed=0), 0)
+
+
+class TestLegacyRepos(unittest.TestCase):
+    """Legacy repositories stay searchable but attract no further work."""
+
+    def setUp(self) -> None:
+        config.load_repos.cache_clear()
+        self.addCleanup(config.load_repos.cache_clear)
+
+    def test_legacy_defaults_to_false(self) -> None:
+        path = _registry({"a": {"root": "C:\\a"}})
+        self.addCleanup(os.unlink, path)
+        self.assertFalse(config.load_repos(path)["a"].legacy)
+
+    def test_legacy_excluded_from_tracing_but_still_registered(self) -> None:
+        path = _registry({"live": {"root": "C:\\l"},
+                          "old": {"root": "C:\\o", "legacy": True}})
+        self.addCleanup(os.unlink, path)
+        os.environ["ALETHEIA_CI_REPOS"] = path
+        self.addCleanup(os.environ.pop, "ALETHEIA_CI_REPOS", None)
+        config.load_repos.cache_clear()
+
+        self.assertIn("old", config.load_repos(), "legacy stays indexed")
+        self.assertNotIn("old", config.traceable_repos(include_legacy=False))
+        self.assertIn("old", config.traceable_repos(include_legacy=True))
+        self.assertNotIn("old", config.active_repos())
+
+    def test_untraceable_is_not_the_same_as_legacy(self) -> None:
+        """Two different reasons to skip: one cannot be measured here, the other
+        is not worth measuring. Conflating them loses why."""
+        path = _registry({"remote": {"root": "C:\\r", "traceable": False},
+                          "old": {"root": "C:\\o", "legacy": True}})
+        self.addCleanup(os.unlink, path)
+        repos = config.load_repos(path)
+        self.assertFalse(repos["remote"].traceable)
+        self.assertFalse(repos["remote"].legacy)
+        self.assertTrue(repos["old"].traceable)
+        self.assertTrue(repos["old"].legacy)
+
+
+class TestVaultHygiene(unittest.TestCase):
+    """The visible vault is finished .md summaries; everything else hides."""
+
+    def _vault(self) -> Path:
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "notes").mkdir()
+        (d / "notes" / "Summary.md").write_text("x", encoding="utf-8")
+        (d / "notes" / "run_manifest.json").write_text("{}", encoding="utf-8")
+        (d / "notes" / "scan.pdf").write_bytes(b"%PDF")
+        (d / ".hidden").mkdir()
+        (d / ".hidden" / "cache.json").write_text("{}", encoding="utf-8")
+        return d
+
+    def test_residue_is_flagged_and_documents_are_not(self) -> None:
+        residue, other = vault_audit.scan(self._vault())
+        self.assertEqual([p.name for p in residue], ["run_manifest.json"])
+        self.assertEqual([p.name for p in other], ["scan.pdf"],
+                         "a filed PDF is not workflow residue")
+
+    def test_dot_folders_are_already_compliant(self) -> None:
+        """Files inside a dot-folder are invisible to Obsidian, so they are not
+        findings - flagging them would make the audit never reach zero."""
+        residue, other = vault_audit.scan(self._vault())
+        self.assertNotIn("cache.json", [p.name for p in residue + other])
+
+    def test_markdown_is_never_residue(self) -> None:
+        residue, other = vault_audit.scan(self._vault())
+        self.assertNotIn("Summary.md", [p.name for p in residue + other])
 
 
 class TestNodeIdentity(unittest.TestCase):

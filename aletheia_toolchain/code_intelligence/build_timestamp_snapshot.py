@@ -32,18 +32,14 @@ from pathlib import Path
 
 from . import config
 
-REPOS = {
-    "network_management": Path(r"F:\network_management"),
-    "quantule_mapper": Path(r"F:\quantule_mapper"),
-    "mark_xlviii": Path(r"F:\Mark-XLVIII-main\Mark-XLVIII-main"),
-    "knowledge_compiler_engine": Path(r"F:\knowledge_compiler_engine (DAG Engine)"),
-}
-GRAPHS = {
-    "network_management": Path(r"F:\network_management\graphify-out\graph.json"),
-    "quantule_mapper": Path(r"F:\quantule_mapper\graphify-out\graph.json"),
-    "mark_xlviii": Path(r"F:\Mark-XLVIII-main\Mark-XLVIII-main\graphify-out\graph.json"),
-    "knowledge_compiler_engine": Path(r"F:\knowledge_compiler_engine (DAG Engine)\graphify-out\graph.json"),
-}
+# Every registered repository, not a hand-maintained subset. The original list
+# named four, which left agent_backend, remember_me and toolset with no dates at
+# all - 1,588 file nodes carrying best_date NULL. Nothing failed; the chronology
+# was simply absent for three repositories, and staleness cannot be computed
+# without it.
+REPOS = {slug: r.root for slug, r in config.load_repos().items()}
+# A graphify export if one happens to sit in the repo; absence is normal.
+GRAPHS = {slug: root / "graphify-out" / "graph.json" for slug, root in REPOS.items()}
 OUT_DB = config.TIMESTAMP_DB
 
 DOC_EXTS = (".md", ".txt", ".rst", ".adoc")

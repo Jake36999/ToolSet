@@ -37,6 +37,7 @@
       "vault_folder": "remember me",
       "display": "Remember Me",
       "traceable": true,
+      "legacy": true,
       "test_dir": "tests"
     },
     "toolset": {
@@ -52,6 +53,7 @@
       "vault_folder": null,
       "display": "Agent Backend",
       "traceable": true,
+      "legacy": true,
       "test_dir": "tests",
       "trace_note": "tests import `orchestrator`, which resolves only from backend/python-daemon - hence test_root differing from root"
     }

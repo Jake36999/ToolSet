@@ -69,9 +69,29 @@ Querying — facts filter first, similarity only ranks what survives:
 python -m code_intelligence.query_tier_store "where session state is persisted" --repo mark_xlviii --observed --no-tests
 ```
 
-Useful filters: `--repo` / `--repos`, `--observed` / `--unobserved`, `--no-tests` /
-`--tests-only`, `--risk HIGH`, `--confidence HIGH`, `--tier 2`, `--entry-points`,
-`--json`. Duplicates are suppressed by default; `--include-duplicates` opts back in.
+Useful filters: `--repo` / `--repos`, `--observed` / `--unobserved` / `--fresh`,
+`--no-tests` / `--tests-only`, `--risk HIGH`, `--confidence HIGH`, `--tier 2`,
+`--entry-points`, `--json`. Duplicates are suppressed by default;
+`--include-duplicates` opts back in.
+
+## Does the vector layer earn its keep?
+
+Measured, not assumed:
+
+```bash
+python -m code_intelligence.benchmark_retrieval -n 40 --repo mark_xlviii
+```
+
+Over 40 queries on `mark_xlviii`, semantic search found the exact target function
+first **42.5%** of the time against **12.5%** for keyword search (McNemar exact,
+p = 0.013). Queries are written by a local model from the *function body* with
+identifiers forbidden, and functions carrying docstrings are excluded, so neither
+method can win on lexical overlap alone.
+
+The comparison is biased toward the baseline — semantic search must place the exact
+slice in its top 10 of 3,690 candidates, keyword search only the right file in its
+top 10 of 185 — and it still loses. Roughly a third of queries were found by
+neither, which is the honest ceiling.
 
 ## Adding a repository
 
@@ -90,6 +110,11 @@ the rest have defaults.
   machine. `network_management` runs across two computers over LAN with DMZ
   databridges, so local coverage would be structurally incomplete rather than
   merely partial.
+- `legacy: true` — for repositories no longer under development. They stay indexed
+  and searchable, because the history is the point, but they are skipped by
+  `run_runtime_trace` and excluded from remediation lists. This is a *different*
+  reason to skip than `traceable: false`: one cannot be measured here, the other is
+  not worth measuring. Keeping them separate preserves why.
 - `display` — used verbatim as a note filename *and* a wikilink target, so
   `\ / : * ? " < > |` are rejected at load rather than midway through an export.
 
@@ -104,8 +129,33 @@ the rest have defaults.
 - Git dates are never used. These repositories were committed in bulk, so commit
   dates record import time. `best_date` prefers dates written inside documents and
   falls back to filesystem mtime.
-- Coverage is a **snapshot**. Nothing currently records when a trace was taken
-  against when the code last changed, so an `observed` flag has no expiry.
+- Coverage is a snapshot, but it now has an expiry. `repos.traced_at` records when
+  each coverage run happened and `nodes.observation_stale` marks observations whose
+  file changed afterwards. **Stale is not the same as unobserved**: stale means the
+  evidence expired and needs a re-trace; unobserved means the suite never reached it
+  and needs a test. `--fresh` on a query demands both observed and unexpired.
+
+## Vault hygiene
+
+The visible vault is **finished `.md` summaries a person would read**. Anything a
+workflow needs to keep beside them — run manifests, sidecar JSON, caches — belongs
+in a dot-prefixed folder, which Obsidian hides from its file tree, its search and
+its graph. The vault already uses this convention (`.System`, `.obsidian`,
+`.ocr-cache`).
+
+This is not tidiness for its own sake: a stray JSON beside the notes shows up in
+search results, gets indexed by plugins, and makes the graph view misrepresent what
+is connected to what. The cost is paid on every look, not once on write.
+
+```bash
+python -m code_intelligence.vault_audit
+python -m code_intelligence.vault_audit --fix
+```
+
+`--fix` moves **workflow residue only** (`.json`, `.log`, `.csv`, `.sqlite`, …).
+Personal documents — PDFs, scans, certificates — are non-markdown too, but they are
+filed content rather than tool output, so they are reported and left alone. Only you
+can tell those apart. `pipeline --check` reports the same thing as a health line.
 
 ## Tests
 

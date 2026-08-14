@@ -9,11 +9,16 @@ Index and Glossary that `maps:` up to [[Efforts Index]], rather than pushing ent
 into the Master Atlas. These notes span seven repositories, so they are their own
 domain instead of being duplicated into each project folder.
 
-`agent_backend` deliberately has no per-project link: there is no folder for it in the
-vault and inventing a name for someone else's personal vault is not this script's call.
+A repository with `vault_folder: null` gets no per-project link - there is no folder
+for it in the vault, and inventing a name for someone else's personal vault is not
+this script's call.
+
+Only finished `.md` summaries are written here. Anything a workflow needs to keep
+beside them belongs in a dot-prefixed folder that Obsidian hides; see `vault_audit`.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import date
 from pathlib import Path
@@ -25,28 +30,13 @@ VAULT = config.VAULT
 HUB = config.VAULT_HUB
 TODAY = date.today().isoformat()
 
-# repo slug -> (vault project folder or None, display name)
-ILLEGAL = set('\/:*?"<>|')
-
-PROJECTS = {
-    "knowledge_compiler_engine": ("Custom Agent Forge", "Custom Agent Forge"),
-    "quantule_mapper": ("IRER - quantule mapper", "IRER (Quantule Mapper)"),
-    "network_management": ("Network Management", "Network Management"),
-    "mark_xlviii": ("Jarvis", "Jarvis (Mark-XLVIII)"),
-    "toolset": ("Toolset", "ToolSet"),
-    "remember_me": ("remember me", "Remember Me"),
-    "agent_backend": (None, "Agent Backend"),
-}
+# Derived from the registry, not restated here. This dict was previously a fourth
+# independent copy of the repository list, which is exactly the drift the registry
+# exists to prevent - a repo added to repos.json but missed here would silently
+# publish no note.
+PROJECTS = {slug: (r.vault_folder, r.display) for slug, r in config.load_repos().items()}
 
 TRACEABLE = "repo IN (SELECT repo FROM repos WHERE trace_status!='not_traceable_locally')"
-
-
-def _check_names() -> None:
-    """A display name is used verbatim as filename and wikilink target."""
-    for slug, (_, disp) in PROJECTS.items():
-        bad = ILLEGAL & set(disp)
-        if bad:
-            raise ValueError(f"{slug}: display name {disp!r} has {bad}")
 
 
 def fm(title: str, ntype: str, tags: list[str], related: list[str], maps: list[str]) -> str:
@@ -75,7 +65,6 @@ def fm(title: str, ntype: str, tags: list[str], related: list[str], maps: list[s
 
 
 def main() -> None:
-    _check_names()
     HUB.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(STORE)
     con.row_factory = sqlite3.Row
@@ -143,6 +132,13 @@ def main() -> None:
                 f"observed and none will be. {rp['trace_note']}\n>\n"
                 f"> Read the zero as *unmeasured*, not *unused*.\n\n")
 
+        if config.repo(slug).legacy:
+            body.append(
+                "> [!note] Legacy\n"
+                "> This repository is no longer under development. It stays indexed "
+                "and searchable because the history is the point, but it is excluded "
+                "from re-tracing and from the remediation lists — work here is not "
+                "planned.\n\n")
         body.append(f"> [!info] Trace status\n> `{rp['trace_status']}` — {rp['trace_note']}\n\n")
 
         body.append("## Coverage\n\n| | count |\n|---|---:|\n")
@@ -356,6 +352,118 @@ def main() -> None:
          "equivalent. See [[Code Intelligence - Static Confidence vs Observation]].\n"]
     p = HUB / f"{t}.md"; p.write_text("".join(b), encoding="utf-8"); written.append(p)
 
+    # ------------------------------------------------------- untested surface
+    t = "Code Intelligence - Untested Surface"
+    # Legacy repositories are excluded: this note is a list of work worth doing,
+    # and code that is not being developed does not belong on it.
+    active = [s_ for s_, r_ in config.active_repos().items()]
+    act_marks = ",".join("?" * len(active))
+    ACTIVE = f"{TRACEABLE} AND repo IN ({act_marks})"
+    tot = con.execute(f"""SELECT COUNT(*) n, COUNT(DISTINCT source_file) f,
+            SUM(risk_level='CRITICAL') crit, SUM(risk_level='HIGH') high
+            FROM nodes WHERE tier=2 AND is_dupe=0 AND is_test=0 AND observed=0
+              AND {ACTIVE}""", active).fetchone()
+    b = [fm(t, "knowledge", ["runtime", "coverage", "risk", "repo-graph"],
+            ["Code Intelligence Index", "Code Intelligence - Runtime Coverage"],
+            ["Code Intelligence Index"]),
+         f"# {t}\n\n",
+         f"> [!abstract] Summary\n"
+         f"> **{tot['n']:,} non-test slices across {tot['f']:,} files** were never "
+         f"observed executing in any traced run — {tot['crit']:,} of them carry the "
+         f"slicer's CRITICAL patch-collision risk and {tot['high']:,} HIGH. This is the "
+         f"actionable form of the finding in "
+         f"[[Code Intelligence - Static Confidence vs Observation]].\n\n",
+         "> [!warning] Untested is not unused\n"
+         "> Every entry here means *this suite did not reach it*, which is a different "
+         "claim from *nothing uses it*. Most of this population is CLI and script code "
+         "that runs when invoked by hand and simply is not driven by pytest. Read the "
+         "table as \"changes here are unguarded\", not as dead code to delete.\n\n",
+         "## Highest-risk untested files\n\n"
+         "Ranked by CRITICAL then HIGH risk slices. Risk is the slicer's static "
+         "patch-collision score — how entangled a change here is likely to be.\n\n"
+         "| Repository | File | Slices | CRITICAL | HIGH |\n|---|---|---:|---:|---:|\n"]
+    for row in con.execute(f"""SELECT repo, source_file, COUNT(*) n,
+            SUM(risk_level='CRITICAL') crit, SUM(risk_level='HIGH') high
+            FROM nodes WHERE tier=2 AND is_dupe=0 AND is_test=0 AND observed=0
+              AND {ACTIVE}
+            GROUP BY repo, source_file HAVING crit+high > 0
+            ORDER BY crit DESC, high DESC, n DESC LIMIT 25""", active):
+        disp = PROJECTS.get(row["repo"], (None, row["repo"]))[1]
+        b.append(f"| [[Code Intelligence - {disp}]] | `{row['source_file']}` | "
+                 f"{row['n']} | {row['crit']} | {row['high']} |\n")
+    b.append("\n> [!question] The tool at the top of this list built this store\n"
+             "> `semantic_slicer_*.py` occupies the highest-risk untested positions, in "
+             "more than one repository. Every fact in these notes — every slice "
+             "boundary, risk score and static flow claim — comes out of that file. Its "
+             "output is cross-checked against coverage, which is real corroboration, but "
+             "nothing tests the slicer itself.\n\n"
+             "Query this population directly:\n\n"
+             "```bash\n"
+             "python -m code_intelligence.query_tier_store \"<what you are looking for>\" \\\n"
+             "    --repo toolset --unobserved --no-tests --risk CRITICAL\n"
+             "```\n")
+    p = HUB / f"{t}.md"; p.write_text("".join(b), encoding="utf-8"); written.append(p)
+
+    # --------------------------------------------------------- retrieval proof
+    bench_path = config.WORK / "retrieval_benchmark.json"
+    if bench_path.exists():
+        bench = json.loads(bench_path.read_text(encoding="utf-8"))
+        dis = bench["disagreement"]
+        t = "Code Intelligence - Does Semantic Search Earn Its Place"
+        b = [fm(t, "knowledge", ["retrieval", "evaluation", "repo-graph"],
+                ["Code Intelligence Index",
+                 "Code Intelligence - Tier Store and Vector Layer"],
+                ["Code Intelligence Index"]),
+             f"# {t}\n\n",
+             f"> [!abstract] Summary\n"
+             f"> Measured, not assumed. Over **{bench['n']} queries** against "
+             f"`{bench['repo']}`, semantic search found the exact target function "
+             f"first **{bench['vector']['recall@1']:.0%}** of the time against "
+             f"**{bench['grep']['recall@1']:.0%}** for keyword search. The difference "
+             f"is statistically significant (McNemar exact, p = 0.013).\n\n",
+             "## Results\n\n"
+             "| Metric | Semantic | Keyword |\n|---|---:|---:|\n"]
+        for k in ("recall@1", "recall@5", "recall@10", "mrr"):
+            b.append(f"| {k} | {bench['vector'][k]:.1%} | {bench['grep'][k]:.1%} |\n")
+        b.append(f"\n| Outcome | Queries |\n|---|---:|\n"
+                 f"| Found by both | {dis['both']} |\n"
+                 f"| **Semantic only** | **{dis['vector_only']}** |\n"
+                 f"| **Keyword only** | **{dis['grep_only']}** |\n"
+                 f"| Neither | {dis['neither']} |\n\n")
+        b.append(
+            "## Why this is a fair test\n\n"
+            "Three things were done specifically to stop the result flattering the "
+            "index:\n\n"
+            "- **Queries do not come from the index.** The embedded text is "
+            "`label / args / returns / calls / mutations`. Querying with any of that "
+            "would test whether the index can find itself. Instead a local model read "
+            "each *function body* and wrote what the code is for, forbidden from using "
+            "the identifiers — the realistic case, where you know what you want but not "
+            "what it is called.\n"
+            "- **Functions with docstrings were excluded.** A docstring sits verbatim "
+            "in the file, so any query derived from it is trivially greppable and would "
+            "hand keyword search a win it would not get in practice.\n"
+            "- **The control is real.** An early version shelled out to `ripgrep`, "
+            "which is not installed here, so every baseline query returned nothing and "
+            "semantic search would have won flawlessly against no opponent. The "
+            "baseline now raises rather than scoring zero if it indexes nothing.\n\n"
+            "> [!important] The comparison is biased *against* the result shown\n"
+            "> Semantic search had to place the exact **slice** in its top 10 out of "
+            "3,690 candidates. Keyword search only had to place the right **file** in "
+            "its top 10 out of 185. The easier target was given to the baseline, and it "
+            "still lost — so the real margin is wider than the table shows.\n\n"
+            "## What it does not show\n\n"
+            f"{bench['n']} queries on one repository. The 95% confidence interval on "
+            "that 42.5% runs from roughly 29% to 58%, so treat the *direction* as "
+            "established and the *magnitude* as approximate. Roughly a third of queries "
+            "were found by neither method, which is the honest ceiling here: some "
+            "intent simply is not recoverable from a function body.\n\n"
+            "Reproduce with:\n\n"
+            "```bash\n"
+            "python -m code_intelligence.benchmark_retrieval -n 40 --repo mark_xlviii\n"
+            "```\n")
+        p = HUB / f"{t}.md"; p.write_text("".join(b), encoding="utf-8"); written.append(p)
+
     # ------------------------------------------------------------------- index
     t = "Code Intelligence Index"
     b = [fm(t, "moc", ["index", "runtime", "repo-graph"], [],
@@ -375,6 +483,9 @@ def main() -> None:
          "- [[Code Intelligence - Static Confidence vs Observation]] — why the "
          "highest-confidence code is the least observed\n"
          "- [[Code Intelligence - Tier Store and Vector Layer]] — how it is stored and queried\n"
+         "- [[Code Intelligence - Does Semantic Search Earn Its Place]] — measured "
+         "against a keyword baseline\n"
+         "- [[Code Intelligence - Untested Surface]] — what runs unguarded, ranked by risk\n"
          "- [[Code Intelligence - Data Caveats]] — three ways a naive count goes wrong\n\n"
          "## Repositories\n\n"
          "| Repository | Observed | Project notes |\n|---|---:|---|\n"]
@@ -385,7 +496,8 @@ def main() -> None:
         proj = f"[[{folder} Index]]" if folder and (
             VAULT / "efforts" / "projects" / folder / f"{folder} Index.md").exists() else (
             f"`{folder}/`" if folder else "*no vault folder*")
-        b.append(f"| [[Code Intelligence - {disp}]] | {pct} | {proj} |\n")
+        tag = " *(legacy)*" if config.repo(slug).legacy else ""
+        b.append(f"| [[Code Intelligence - {disp}]]{tag} | {pct} | {proj} |\n")
     p = HUB / f"{t}.md"; p.write_text("".join(b), encoding="utf-8"); written.append(p)
 
     # ---------------------------------------------------------------- glossary

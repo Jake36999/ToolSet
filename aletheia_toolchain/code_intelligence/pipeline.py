@@ -26,6 +26,7 @@ STEPS = [
     ("build_tier_store", "bundles + dates -> store.sqlite + nodes/*.json"),
     ("run_runtime_trace", "coverage.py -> observed / observed_fraction"),
     ("tag_nodes", "is_test / is_dupe / in_worktree"),
+    ("staleness", "traced_at + observation_stale (does observed still hold?)"),
     ("build_vector_layer", "per-repo Chroma collections"),
     ("export_obsidian", "publish summaries into the vault"),
 ]
@@ -41,8 +42,10 @@ def check() -> int:
     except config.ConfigError as exc:
         print(f"\nFATAL: {exc}")
         return 1
+    legacy = [s for s, r in repos.items() if r.legacy]
     print(f"registered: {len(repos)} repositories "
-          f"({sum(1 for r in repos.values() if r.traceable)} traceable)")
+          f"({sum(1 for r in repos.values() if r.traceable)} traceable"
+          + (f", {len(legacy)} legacy: {', '.join(legacy)}" if legacy else "") + ")")
 
     missing_roots = [s for s, r in repos.items() if not r.root.exists()]
     if missing_roots:
@@ -84,6 +87,17 @@ def check() -> int:
         print(f"{'  observed':<22}{'False':<9}run run_runtime_trace")
     print(f"{'  tagged':<22}{str('is_dupe' in cols):<9}"
           f"{'' if dedup else 'run tag_nodes - counts are inflated without it'}")
+    if "observation_stale" in cols:
+        st = con.execute(f"SELECT COUNT(*) FROM nodes WHERE tier=2 AND observation_stale=1 "
+                         f"{dedup}").fetchone()[0]
+        never = con.execute("SELECT COUNT(*) FROM repos WHERE traced_at IS NULL "
+                            "AND trace_status != 'not_traceable_locally'").fetchone()[0]
+        detail = f"{st:,} observations expired" if st else "no expired observations"
+        if never:
+            detail += f"; {never} traceable repo(s) never traced"
+        print(f"{'  freshness':<22}{'True':<9}{detail}")
+    else:
+        print(f"{'  freshness':<22}{'False':<9}run staleness - observed has no expiry")
     con.close()
 
     if config.CHROMA_DIR.exists():
@@ -99,6 +113,16 @@ def check() -> int:
         print(f"{'vector layer':<22}{'False':<9}run build_vector_layer")
     print(f"{'vault notes':<22}"
           f"{str(config.VAULT_HUB.exists()):<9}{config.VAULT_HUB}")
+    # The vault is meant to hold finished summaries only. Residue accumulates
+    # quietly - it shows up in Obsidian's search and graph without ever raising
+    # anything - so the health check is the place to notice it.
+    if config.VAULT.exists():
+        from .vault_audit import scan
+        residue, other = scan(config.VAULT)
+        state = "clean" if not residue else f"{len(residue)} file(s) to hide"
+        extra = f"; {len(other)} non-markdown left alone" if other else ""
+        print(f"{'  vault hygiene':<22}{str(not residue):<9}{state}{extra}"
+              + ("  -> python -m code_intelligence.vault_audit --fix" if residue else ""))
     return 0
 
 

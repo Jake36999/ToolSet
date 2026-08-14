@@ -26,6 +26,7 @@ memory), which coverage does not provide.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import shutil
 import sqlite3
@@ -40,28 +41,23 @@ STORE = config.STORE_DIR
 OUT = config.RUNTIME_DIR
 WATCHER = config.WATCHER
 
-# network_management is excluded for a structural reason, not caution: its stack
-# runs across two machines over LAN with DMZ databridges, so coverage gathered on
-# this host alone would be systematically incomplete rather than merely risky. No
-# local trace can characterise that repo honestly.
-# Some suites must be run from a package root rather than the repository root:
-# agent_backend's tests import `orchestrator`, which sits beside them under
-# backend/python-daemon (the copy under generated_files/ is a packaged artefact
-# and cannot resolve it). `store_root` is therefore tracked separately, because
-# the tier store keys source_file relative to the REPO root — mapping coverage
-# paths against the package root would match nothing and report a clean zero.
-#
-# Neither of these repos needs a running service. An earlier note recording that
-# they did was inferred from what the repos contain, not from what the suites
-# actually require: both collect (450 and 274 tests) with nothing running.
-TARGETS = [
-    ("agent_backend",
-     r"C:\Users\jakem\Documents\Agent backend\backend\python-daemon", "tests",
-     r"C:\Users\jakem\Documents\Agent backend"),
-    ("remember_me",
-     r"D:\remember_me\project-Mnemosyne-main\backend", "tests",
-     r"D:\remember_me"),
-]
+# Per-repository quirks now live in repos.json rather than here: `traceable` for
+# stacks no local run can characterise, `test_root` for suites that only import
+# from a package subdirectory, `pytest_serial` for suites whose own config defeats
+# coverage. Encoding them as data is what stops this file from drifting back into
+# a hand-maintained list of special cases.
+def targets(include_legacy: bool = False) -> list[tuple[str, str, str, str]]:
+    """Which repositories to trace, from the registry rather than a hardcoded list.
+
+    Legacy repositories are skipped by default. They stay indexed and searchable —
+    the history is the point — but re-running their suites spends time on code that
+    is not being developed, and refreshes an observation nobody is going to act on.
+    Pass --include-legacy to trace them anyway.
+    """
+    out = []
+    for slug, r in config.traceable_repos(include_legacy=include_legacy).items():
+        out.append((slug, str(r.test_root), r.test_dir, str(r.root)))
+    return out
 
 PYTEST_TIMEOUT = 1800
 
@@ -82,13 +78,19 @@ def run_suite(slug: str, root: str, testdir: str) -> dict:
         # Keep going past failures: a red suite still executes code, and coverage
         # of a failing run is still evidence of what ran.
         "--continue-on-collection-errors",
-        # Force serial execution. mark_xlviii's pytest.ini sets `addopts = -n auto`,
-        # so pytest-xdist runs tests in worker subprocesses that `coverage run`
-        # does not trace - it measured the orchestrating parent and reported 0
-        # executed lines across 97 files while 1,192 tests passed. Slower, but a
-        # zero from an untraced subprocess is indistinguishable from real absence.
-        "-n", "0",
     ]
+    # Force serial execution only where the suite's own config would parallelise.
+    # mark_xlviii's pytest.ini sets `addopts = -n auto`, so pytest-xdist runs tests
+    # in worker subprocesses that `coverage run` does not trace - it measured the
+    # orchestrating parent and reported 0 executed lines across 97 files while
+    # 1,192 tests passed. A zero from an untraced subprocess is indistinguishable
+    # from real absence, so it has to be prevented rather than detected.
+    #
+    # Passing it unconditionally is not safe: `-n` is an unrecognised argument when
+    # pytest-xdist is absent, which would turn a working suite into a collection
+    # error. So it is opt-in per repository via `pytest_serial`.
+    if config.repo(slug).pytest_serial:
+        env_cmd += ["-n", "0"]
     started = time.time()
     try:
         proc = subprocess.run(env_cmd, cwd=str(repo), capture_output=True, text=True,
@@ -198,9 +200,27 @@ def upgrade_confidences(slug: str, root: str, cov_json: Path,
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--include-legacy", action="store_true",
+                    help="also trace repositories marked legacy in repos.json")
+    ap.add_argument("--repo", help="trace only this repository")
+    args, _ = ap.parse_known_args()
+
     OUT.mkdir(parents=True, exist_ok=True)
+    todo = targets(include_legacy=args.include_legacy)
+    if args.repo:
+        todo = [t for t in todo if t[0] == args.repo]
+        if not todo:
+            print(f"{args.repo}: not traceable, unknown, or legacy "
+                  f"(use --include-legacy)")
+            return
+    skipped = [s for s, r in config.load_repos().items()
+               if r.legacy and not args.include_legacy]
+    if skipped:
+        print(f"skipping legacy: {', '.join(skipped)}", flush=True)
+
     report = []
-    for entry in TARGETS:
+    for entry in todo:
         slug, root, testdir = entry[0], entry[1], entry[2]
         store_root = entry[3] if len(entry) > 3 else root
         print(f"=== {slug} ===", flush=True)

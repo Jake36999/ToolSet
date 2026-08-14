@@ -19,10 +19,17 @@ Pipeline order (each step depends on the previous):
     3. build_tier_store         bundles + dates -> store.sqlite + nodes/*.json
     4. run_runtime_trace        coverage.py -> observed / observed_fraction
     5. tag_nodes                is_test / is_dupe / in_worktree
-    6. build_vector_layer       per-repo Chroma collections
-    7. export_obsidian          publish summaries into the vault
+    6. staleness                traced_at -> observation_stale (has observed expired?)
+    7. build_vector_layer       per-repo Chroma collections
+    8. export_obsidian          publish summaries into the vault
 
-Steps 3-7 are re-runnable; 4 and 6 are resumable. Run the whole chain with:
+Two side tools, neither on the chain:
+
+    benchmark_retrieval   does semantic search beat keyword search? (it does: 42.5%
+                          vs 12.5% recall@1, McNemar p = 0.013)
+    vault_audit           keep the vault to finished .md summaries; hide residue
+
+Steps 3-8 are re-runnable; 4 and 7 are resumable. Run the whole chain with:
 
     python -m code_intelligence.pipeline --from build_tier_store
 

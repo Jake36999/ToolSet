@@ -57,6 +57,12 @@ def build_where(args) -> dict | None:
         clauses.append({"observed": {"$eq": 1}})
     if args.unobserved:
         clauses.append({"observed": {"$eq": 0}})
+    if args.fresh:
+        # Observed AND the file has not changed since the trace. "Fresh" is a
+        # stricter claim than "observed" and deserves its own flag rather than
+        # being conflated with it.
+        clauses.append({"observed": {"$eq": 1}})
+        clauses.append({"observation_stale": {"$eq": 0}})
     if args.risk:
         clauses.append({"risk_level": {"$eq": args.risk}})
     if args.confidence:
@@ -91,7 +97,8 @@ def enrich(node_ids: list[str]) -> dict[str, dict]:
     rows = con.execute(
         f"""SELECT node_id, repo, tier, kind, label, source_file, start_line, end_line,
                    json_path, source_link, risk_level, flow_confidence,
-                   COALESCE(observed,0) observed, observed_fraction, evidence, best_date
+                   COALESCE(observed,0) observed, observed_fraction, evidence, best_date,
+                   COALESCE(observation_stale,0) observation_stale
             FROM nodes WHERE node_id IN ({marks})""", node_ids).fetchall()
     con.close()
     return {r["node_id"]: dict(r) for r in rows}
@@ -106,6 +113,8 @@ def main() -> None:
     ap.add_argument("--tier", type=int, choices=[1, 2])
     ap.add_argument("--kind")
     ap.add_argument("--observed", action="store_true", help="only code proven to have run")
+    ap.add_argument("--fresh", action="store_true",
+                    help="observed AND unchanged since the trace (evidence still holds)")
     ap.add_argument("--unobserved", action="store_true", help="only code never seen to run")
     ap.add_argument("--risk", help="e.g. HIGH")
     ap.add_argument("--confidence", help="static flow confidence: HIGH/MEDIUM/LOW")
@@ -178,6 +187,10 @@ def main() -> None:
         # read as equivalent.
         obs = (f"OBSERVED ({int(round(100 * (n.get('observed_fraction') or 0)))}% of lines)"
                if n.get("observed") else "not observed in any traced run")
+        if n.get("observation_stale"):
+            # Stale is not the same claim as unobserved: the evidence expired,
+            # which calls for a re-trace, not for writing a test.
+            obs += " [STALE - file changed since the trace]"
         flow = n.get("flow_confidence")
         static = f"static flow: {flow}" if flow else "no static flow position"
         print(f"\n{i}. [{h['repo']}] {n.get('label') or h['node_id']}   (sim {sim:.3f})")
