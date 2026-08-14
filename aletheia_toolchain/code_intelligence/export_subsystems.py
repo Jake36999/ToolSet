@@ -31,6 +31,7 @@ from datetime import date
 from pathlib import Path
 
 from . import config
+from .describe import describe
 from .export_components import build_name_map, fm
 
 TODAY = date.today().isoformat()
@@ -197,7 +198,10 @@ def main() -> None:
                 (slug,)).fetchall()
             mine = [x for x in ranked if subsystem_of(x["source_file"]) == gname]
             mine.sort(key=lambda x: -x["slices"])
-            b.append("\n## Files\n\n| File | Symbols | Observed |\n|---|---:|---:|\n")
+            # A purpose per row turns this from an inventory into a contents
+            # page: the reader picks the file they want without opening any.
+            b.append("\n## Files\n\n| File | What it is for | Symbols | Observed |\n"
+                     "|---|---|---:|---:|\n")
             for x in mine[:20]:
                 # Link only where a note was actually written. A file that
                 # earned no note still belongs in this table - it is part of the
@@ -205,7 +209,10 @@ def main() -> None:
                 link = names.get(x["source_file"])
                 cell = (f"[[{link}]]" if link and (out / f"{link}.md").exists()
                         else f"`{Path(x['source_file']).name}`")
-                b.append(f"| {cell} | {x['slices']} | {x['obs']} |\n")
+                d = describe(r.root, x["source_file"])
+                why = d["purpose"] or (d["headline"]["says"] if d["headline"] else "")
+                why = why.replace("|", "\\|")[:110] or "_not stated_"
+                b.append(f"| {cell} | {why} | {x['slices']} | {x['obs']} |\n")
             if len(mine) > 20:
                 tail = (f", listed in [[{r.display} Components]]"
                         if has_components else "")

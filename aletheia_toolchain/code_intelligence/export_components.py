@@ -30,6 +30,7 @@ from datetime import date
 from pathlib import Path
 
 from . import config
+from .describe import describe
 
 TODAY = date.today().isoformat()
 MAX_LIST = 25
@@ -229,6 +230,13 @@ def build(repo_slug: str, out_dir: Path, con: sqlite3.Connection,
         slices.setdefault(s["source_file"], []).append(s)
     stypes = slice_types(store, tier2)
 
+    # Purpose extraction, once per repository. Reads each file and the repo's
+    # documentation, so it is the slowest part of the export and is done in one
+    # pass rather than per note.
+    described: dict[str, dict] = {}
+    for f in files:
+        described[f["source_file"]] = describe(r.root, f["source_file"])
+
     muts: dict[str, set[str]] = {}
     for m in con.execute("SELECT file_path, variable FROM mutations WHERE repo=?",
                          (repo_slug,)):
@@ -274,11 +282,42 @@ def build(repo_slug: str, out_dir: Path, con: sqlite3.Connection,
                 ["component", repo_slug.replace("_", "-"), "repo-graph"]
                 + (["test-suite"] if f["is_test"] else []),
                 [index_name], [index_name]),
-             f"# {title}\n\n",
-             f"> [!abstract] Summary\n"
-             f"> `{sf}` — **{len(my_slices)}** function(s)/class(es). "
-             f"Imports **{len(deps)}** file(s) in this repository; "
-             f"**{len(rdeps)}** import it. Role: *{role}*.\n\n"]
+             f"# {title}\n\n"]
+
+        # ---- what it is for, before what it is made of --------------------
+        # A note that opens with symbol counts leaves the reader no better off
+        # than an `ls`: they still have to open the file to learn what it does,
+        # which makes the note redundant. Purpose comes first, and it is quoted
+        # from the author - a docstring or a document - never composed here.
+        desc = described.get(sf) or {}
+        stated = desc.get("purpose")
+        head = desc.get("headline")
+        from_doc = head["says"] if head else None
+        if stated:
+            b.append(f"> [!abstract] What it is for\n> {stated}\n>\n"
+                     f"> — the file's own module docstring.\n\n")
+        elif from_doc:
+            src = head["doc"]
+            b.append(f"> [!abstract] What it is for\n> {from_doc}\n>\n"
+                     f"> — from `{src}`. The file itself states no purpose.\n\n")
+        else:
+            b.append("> [!question] No stated purpose\n"
+                     "> This file carries no module docstring and no document "
+                     "describes it. What it does has to be read from the code — "
+                     "which is itself a finding, not a gap in this note.\n\n")
+
+        # ---- how it works, in the author's words --------------------------
+        sym_docs = desc.get("symbols") or []
+        if sym_docs:
+            b.append("## How it works\n\nDocumented symbols, quoted from the "
+                     "source:\n\n")
+            b += [f"- **`{n}`** — {d}\n" for n, d in sym_docs]
+            b.append("\n")
+
+        b.append(f"> [!info] Shape\n"
+                 f"> `{sf}` — **{len(my_slices)}** function(s)/class(es). "
+                 f"Imports **{len(deps)}** file(s) here; **{len(rdeps)}** import it. "
+                 f"Role: *{role}*.\n\n")
 
         # ---- context of use: the part static analysis cannot supply -------
         if not r.traceable:
@@ -368,6 +407,17 @@ def build(repo_slug: str, out_dir: Path, con: sqlite3.Connection,
                 b.append(f"| `{s['label']}` | {kind} | {line} | {ran} | {risk} |\n")
             if len(my_slices) > 60:
                 b.append(f"\n_…and {len(my_slices)-60} more._\n")
+
+        # Where the documentation talks about this file. Being described in
+        # several places is itself informative - it usually means the file sits
+        # on a boundary someone had to explain more than once.
+        mentions = desc.get("mentions") or []
+        if len(mentions) > 1:
+            b.append("\n## Described in\n\n"
+                     f"Named in **{len(mentions)}** documents. What each says about "
+                     "it:\n\n| Document | What it says |\n|---|---|\n")
+            for m in mentions:
+                b.append(f"| `{m['doc']}` | {m['says'].replace('|', chr(92) + '|')} |\n")
 
         b.append(f"\n## Source\n\n[Open {Path(sf).name}]({f['source_link']})\n\n")
         b.append("## Review\n\n"
