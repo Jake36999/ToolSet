@@ -134,7 +134,15 @@ def main() -> None:
                               COALESCE(is_test,0) is_test, COALESCE(is_dupe,0) is_dupe,
                               COALESCE(in_worktree,0) in_worktree,
                               flow_confidence, is_entry_point, best_date
-                              FROM nodes WHERE repo=?""", (repo,)).fetchall()
+                              FROM nodes WHERE repo=?
+                              -- Duplicates are never embedded. They are copies of
+                              -- code already indexed at the repository root, every
+                              -- query filters them out, and embedding them cost
+                              -- 4,067 vectors and seven minutes of every rebuild
+                              -- to produce results that could not be returned.
+                              -- `canonical_of` on the SQLite row still points at
+                              -- the original, so a suppressed copy stays traceable.
+                                AND COALESCE(is_dupe, 0) = 0""", (repo,)).fetchall()
         coll = client.get_or_create_collection(
             name=f"tier_{repo}"[:60],
             metadata={"repo": repo, "hnsw:space": "cosine"},

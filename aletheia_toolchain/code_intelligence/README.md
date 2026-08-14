@@ -71,8 +71,13 @@ python -m code_intelligence.query_tier_store "where session state is persisted" 
 
 Useful filters: `--repo` / `--repos`, `--observed` / `--unobserved` / `--fresh`,
 `--no-tests` / `--tests-only`, `--risk HIGH`, `--confidence HIGH`, `--tier 2`,
-`--entry-points`, `--json`. Duplicates are suppressed by default;
-`--include-duplicates` opts back in.
+`--entry-points`, `--json`.
+
+Duplicates are **not embedded at all**. They are copies of code already indexed at
+the repository root, every query filtered them out, and building them cost 4,067
+vectors and seven minutes of every rebuild to produce results that could never be
+returned. Their SQLite rows remain, with `canonical_of` pointing at the original,
+so a suppressed copy is still traceable.
 
 ## Does the vector layer earn its keep?
 

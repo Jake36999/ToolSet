@@ -75,13 +75,10 @@ def build_where(args) -> dict | None:
         clauses.append({"is_test": {"$eq": 0}})
     if args.tests_only:
         clauses.append({"is_test": {"$eq": 1}})
-    # Duplicates are suppressed by default, and the suppression is announced
-    # rather than silent. Returning the same function three times from three
-    # worktree checkouts is not three answers, and it was observed filling an
-    # entire top-3. Only nodes with a known root-level original are hidden;
-    # worktree code that exists nowhere else stays visible.
-    if not args.include_duplicates:
-        clauses.append({"is_dupe": {"$eq": 0}})
+    # Kept as a guard rather than a filter: nothing with is_dupe=1 is embedded
+    # any more, but an index built before that change still holds them, and a
+    # stale index should not start returning the same function three times.
+    clauses.append({"is_dupe": {"$eq": 0}})
     if not clauses:
         return None
     return clauses[0] if len(clauses) == 1 else {"$and": clauses}
@@ -125,9 +122,9 @@ def main() -> None:
     # what already covers it.
     ap.add_argument("--no-tests", action="store_true", help="exclude test-suite nodes")
     ap.add_argument("--tests-only", action="store_true", help="only test-suite nodes")
-    ap.add_argument("--include-duplicates", action="store_true",
-                    help="include worktree copies of code indexed at the repo root "
-                         "(4,067 nodes in agent_backend; suppressed by default)")
+    # No --include-duplicates flag: duplicates are not embedded at all, so it
+    # could only ever be a no-op that looked like a working option. Their SQLite
+    # rows remain, with canonical_of pointing at the original.
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 

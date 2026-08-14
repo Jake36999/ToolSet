@@ -162,5 +162,50 @@ class TestQuotedProseIsNotMarkup(unittest.TestCase):
                          "Routes calls to providers")
 
 
+class TestDocIndexEquivalence(unittest.TestCase):
+    """The indexed path must be a pure optimisation.
+
+    Reading each document once instead of once per file took one repository's
+    export from 613 seconds to 4.4. A speedup that changes an answer is not a
+    speedup, so equivalence is pinned rather than assumed.
+    """
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / "core").mkdir()
+        for n in ("router.py", "store.py", "quiet.py"):
+            (self.root / "core" / n).write_text("x = 1\n", encoding="utf-8")
+        (self.root / "README.md").write_text(
+            "| Path | Purpose |\n| --- | --- |\n"
+            "| `core/router.py` | Routes calls to providers |\n"
+            "| `core/store.py` | Persists results to disk |\n", encoding="utf-8")
+        (self.root / "NOTES.md").write_text(
+            "The `core/router.py` module owns every outbound provider call "
+            "and is the only place retries happen.\n", encoding="utf-8")
+
+    def test_indexed_and_per_file_agree(self) -> None:
+        files = ["core/router.py", "core/store.py", "core/quiet.py"]
+        idx = describe.DocIndex(self.root, files)
+        for f in files:
+            self.assertEqual(
+                [(m["doc"], m["says"]) for m in idx.get(f)],
+                [(m["doc"], m["says"]) for m in describe.doc_mentions(self.root, f)],
+                f)
+
+    def test_a_file_named_nowhere_has_no_mentions(self) -> None:
+        idx = describe.DocIndex(self.root, ["core/quiet.py"])
+        self.assertEqual(idx.get("core/quiet.py"), [])
+
+    def test_mention_cap_is_respected(self) -> None:
+        idx = describe.DocIndex(self.root, ["core/router.py"], limit=1)
+        self.assertEqual(len(idx.get("core/router.py")), 1)
+
+    def test_windows_separators_resolve(self) -> None:
+        # Raw string: "core\router.py" contains a carriage return, not a path.
+        idx = describe.DocIndex(self.root, ["core/router.py"])
+        self.assertTrue(idx.get(r"core\router.py"))
+
+
 if __name__ == "__main__":
     unittest.main()

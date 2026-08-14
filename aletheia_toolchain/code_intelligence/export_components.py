@@ -30,7 +30,7 @@ from datetime import date
 from pathlib import Path
 
 from . import config
-from .describe import describe
+from .describe import DocIndex, describe
 
 TODAY = date.today().isoformat()
 MAX_LIST = 25
@@ -237,9 +237,14 @@ def build(repo_slug: str, out_dir: Path, con: sqlite3.Connection,
     # Purpose extraction, once per repository. Reads each file and the repo's
     # documentation, so it is the slowest part of the export and is done in one
     # pass rather than per note.
+    # One pass over the repository's documentation, shared by every file. Doing
+    # it per file was O(files x documents) - 235,400 document reads and ten
+    # minutes on quantule_mapper alone.
+    doc_index = DocIndex(r.root, [f["source_file"] for f in files])
     described: dict[str, dict] = {}
     for f in files:
-        described[f["source_file"]] = describe(r.root, f["source_file"], repo_slug)
+        described[f["source_file"]] = describe(r.root, f["source_file"], repo_slug,
+                                               index=doc_index)
 
     muts: dict[str, set[str]] = {}
     for m in con.execute("SELECT file_path, variable FROM mutations WHERE repo=?",

@@ -31,7 +31,7 @@ from datetime import date
 from pathlib import Path
 
 from . import config
-from .describe import describe
+from .describe import DocIndex, describe
 from .export_components import build_name_map, fm
 
 TODAY = date.today().isoformat()
@@ -113,9 +113,11 @@ def main() -> None:
         data = gather(con, slug)
         groups = {k: v for k, v in data["groups"].items()
                   if len(v["files"]) >= MIN_FILES}
-        names = build_name_map(r.display, [f["source_file"] for f in con.execute(
+        all_files = [f["source_file"] for f in con.execute(
             "SELECT source_file FROM nodes WHERE repo=? AND tier=1 AND is_dupe=0",
-            (slug,))])
+            (slug,))]
+        names = build_name_map(r.display, all_files)
+        doc_index = DocIndex(r.root, all_files)
 
         written = []
         for gname, g in sorted(groups.items(), key=lambda kv: -kv[1]["slices"]):
@@ -209,7 +211,7 @@ def main() -> None:
                 link = names.get(x["source_file"])
                 cell = (f"[[{link}]]" if link and (out / f"{link}.md").exists()
                         else f"`{Path(x['source_file']).name}`")
-                d = describe(r.root, x["source_file"], slug)
+                d = describe(r.root, x["source_file"], slug, index=doc_index)
                 why = (d["text"] or "").replace("|", "\\|")[:110] or "_not stated_"
                 # A tick marks a purpose a person stood behind, so the reader can
                 # see at a glance which rows are asserted and which are quotations
