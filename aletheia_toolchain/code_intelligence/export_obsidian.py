@@ -178,6 +178,15 @@ def main() -> None:
                 tail = " No index note there yet."
             body.append(f"> [!note] Project notes\n> Component-level notes for this "
                         f"repository live in `{folder}/`.{tail}\n")
+            # Compiled subsystem reports are the layer to read first — a list of
+            # 163 file notes is a store, not a document.
+            subs = sorted((VAULT / "efforts" / "projects" / folder)
+                          .glob(f"{disp} — *.md"))
+            if subs:
+                body.append("\n## Subsystems\n\nOne compiled report per part of the "
+                            "system: what it is, whether it runs, and what calls "
+                            "into it. Read these before any individual file note.\n\n")
+                body += [f"- [[{x.stem}]]\n" for x in subs]
         else:
             body.append("> [!question] No project folder\n"
                         "> This repository has no folder in `efforts/projects/`. The summary "

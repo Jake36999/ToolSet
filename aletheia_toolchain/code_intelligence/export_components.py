@@ -184,6 +184,22 @@ def derive_role(is_entry: bool, n_in: int, n_out: int, is_test: bool) -> str:
     return "internal module"
 
 
+def earns_a_note(slices: int, is_entry: bool, observed: int, risky: int) -> bool:
+    """Does this file have anything worth a page of its own?
+
+    A note per file is the wrong unit for a reader: 659 of `remember_me`'s 947
+    files define no symbols at all, so most of those notes would be empty shells
+    carrying a heading and four "none" sections. The atomic data stays in the
+    store and stays queryable; the vault gets a page only where a page has
+    content.
+
+    Anything with real structure qualifies, and so does anything an entry point,
+    an observation or a risk score makes interesting regardless of size — a
+    two-line `main()` earns its note.
+    """
+    return slices >= 3 or is_entry or observed > 0 or risky > 0
+
+
 def build(repo_slug: str, out_dir: Path, con: sqlite3.Connection,
           include_tests: bool = True) -> list[Path]:
     r = config.repo(repo_slug)
@@ -222,12 +238,30 @@ def build(repo_slug: str, out_dir: Path, con: sqlite3.Connection,
                             (repo_slug,)).fetchone()[0]
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Which files will get a note, decided before any are written, so a note can
+    # link its dependencies correctly on the first pass.
+    written_titles = {
+        names[f["source_file"]] for f in files
+        if (include_tests or not f["is_test"])
+        and earns_a_note(
+            len(slices.get(f["source_file"], [])),
+            bool(f["is_entry_point"]),
+            sum(1 for s in slices.get(f["source_file"], []) if s["observed"]),
+            sum(1 for s in slices.get(f["source_file"], [])
+                if s["risk_level"] in ("CRITICAL", "HIGH")))}
     index_name = f"{r.display} Components"
     written = []
 
+    skipped = 0
     for f in files:
         sf = f["source_file"]
         if f["is_test"] and not include_tests:
+            continue
+        my = slices.get(sf, [])
+        if not earns_a_note(len(my), bool(f["is_entry_point"]),
+                            sum(1 for s in my if s["observed"]),
+                            sum(1 for s in my if s["risk_level"] in ("CRITICAL", "HIGH"))):
+            skipped += 1
             continue
         title = names[sf]
         my_slices = slices.get(sf, [])
@@ -275,7 +309,10 @@ def build(repo_slug: str, out_dir: Path, con: sqlite3.Connection,
         # ---- connection to the system -------------------------------------
         b.append("## Connections\n\n### Imports from this repository\n\n")
         if deps:
-            b += [f"- [[{names[d]}]]\n" for d in deps[:MAX_LIST]]
+            # A dependency without a note is still a real dependency. Name it
+            # plainly rather than linking into a page that does not exist.
+            b += [(f"- [[{names[d]}]]\n" if names[d] in written_titles
+                   else f"- `{d}`\n") for d in deps[:MAX_LIST]]
             if len(deps) > MAX_LIST:
                 b.append(f"- …and {len(deps)-MAX_LIST} more\n")
         else:
@@ -284,7 +321,8 @@ def build(repo_slug: str, out_dir: Path, con: sqlite3.Connection,
 
         b.append("\n### Imported by\n\n")
         if rdeps:
-            b += [f"- [[{names[d]}]]\n" for d in rdeps[:MAX_LIST]]
+            b += [(f"- [[{names[d]}]]\n" if names[d] in written_titles
+                   else f"- `{d}`\n") for d in rdeps[:MAX_LIST]]
             if len(rdeps) > MAX_LIST:
                 b.append(f"- …and {len(rdeps)-MAX_LIST} more\n")
         else:
@@ -341,6 +379,9 @@ def build(repo_slug: str, out_dir: Path, con: sqlite3.Connection,
         p.write_text("".join(b), encoding="utf-8")
         written.append(p)
 
+    if skipped:
+        print(f"               {skipped} files had nothing to say and got no note",
+              flush=True)
     return written
 
 
@@ -377,19 +418,44 @@ def write_index(repo_slug: str, out_dir: Path, con: sqlite3.Connection,
          "> *Observed* means measured by coverage during a real test run, not "
          "inferred. A file that never ran is not thereby unused — scripts and CLI "
          "tools invoked by hand look identical to dead code from here.\n\n",
-         "## Implementation\n\n| File | Symbols | Observed | Role |\n|---|---:|---:|---|\n"]
+         ]
+    # Compiled reports first. A reader wants the shape of a subsystem before a
+    # list of its files, and a list of 163 files is not a document.
+    subs = sorted(out_dir.glob(f"{r.display} — *.md"))
+    if subs:
+        b.append("## Read these first\n\n"
+                 "One compiled report per subsystem — what that part of the system "
+                 "is, whether it runs, and what calls into it.\n\n")
+        b += [f"- [[{x.stem}]]\n" for x in subs]
+        b.append("\n")
+    b.append("## Every file with something to say\n\n"
+             "A file defining no symbols, with no entry point, no observation and no "
+             "risk score gets no note — an empty page is worse than an absent one. "
+             "Its data stays in the store and stays queryable.\n\n"
+             "| File | Symbols | Observed | Role |\n|---|---:|---:|---|\n")
 
     fwd_note = f"[[Code Intelligence - {r.display}]]"
+    # Link only files that actually got a note. Listing every indexed file made
+    # the index the largest source of broken links in the vault the moment thin
+    # files stopped earning a page.
     for f in sorted(code, key=lambda x: -counts.get(x["source_file"], 0)):
         sf = f["source_file"]
+        if names.get(sf) not in generated:
+            continue
         b.append(f"| [[{names[sf]}]] | {counts.get(sf,0)} | "
                  f"{obs.get(sf,0)} | {'entry point' if f['is_entry_point'] else ''} |\n")
-    if tests:
+    listed_tests = [f for f in tests if names.get(f["source_file"]) in generated]
+    if listed_tests:
         b.append("\n## Test suites\n\n| File | Symbols | Observed |\n|---|---:|---:|\n")
-        for f in sorted(tests, key=lambda x: -counts.get(x["source_file"], 0)):
+        for f in sorted(listed_tests, key=lambda x: -counts.get(x["source_file"], 0)):
             sf = f["source_file"]
             b.append(f"| [[{names[sf]}]] | {counts.get(sf,0)} | "
                      f"{obs.get(sf,0)} |\n")
+    n_skipped = len(code) + len(tests) - len(generated)
+    if n_skipped > 0:
+        b.append(f"\n_{n_skipped} further indexed files define no symbols and have "
+                 f"no entry point, observation or risk score, so they have no note. "
+                 f"They remain in the store and are returned by queries._\n")
     # Anything else already in this folder. These are hand-written notes that
     # predate the export and, before this index existed, were reachable from
     # nowhere in the vault - orphans in the graph view despite being the most
