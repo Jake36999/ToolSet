@@ -10,9 +10,8 @@ what has to be true for a downstream claim to be honest, not what the current
 implementation happens to do. Where the implementation is wrong, the test fails and
 says why rather than being written to match.
 
-DEFECT-1 through DEFECT-4 are fixed. Every test here passes and now guards a fix
-rather than documenting a defect. DEFECT-5 (provenance) is a design change in the
-bundle format and is tracked in `docs/semantic-slicer-assessment.md`.
+DEFECT-1 through DEFECT-5 are fixed. Every test here passes and now guards a fix
+rather than documenting a defect.
 
 The module filename contains a dot, so it cannot be imported normally.
 """
@@ -21,7 +20,9 @@ from __future__ import annotations
 import ast
 import importlib.util
 import pathlib
+import shutil
 import sys
+import tempfile
 import unittest
 
 _SRC = pathlib.Path(__file__).resolve().parents[1] / "semantic_slicer_v7.0.py"
@@ -340,6 +341,52 @@ class TestExecutionPaths(unittest.TestCase):
         that simply ended must not claim it was cut short."""
         p = self._paths("def main():\n    pass\n")
         self.assertFalse(p["m.py"]["truncated"])
+
+
+class TestProvenance(unittest.TestCase):
+    """A bundle must say what it was built from, and when, without one costing
+    the other. Determinism was previously bought by suppressing the timestamp
+    entirely, which is why trace dates had to be recovered from file mtimes."""
+
+    FILES = [{"path": "b.py", "fingerprint": {"size_bytes": 2, "sha256": "bb"}},
+             {"path": "a.py", "fingerprint": {"size_bytes": 1, "sha256": "aa"}}]
+
+    def test_content_hash_ignores_file_order(self) -> None:
+        h = slicer.canonical_content_hash
+        self.assertEqual(h(self.FILES), h(list(reversed(self.FILES))))
+
+    def test_content_hash_changes_with_content(self) -> None:
+        changed = [dict(self.FILES[0]),
+                   {"path": "a.py", "fingerprint": {"size_bytes": 1, "sha256": "ZZ"}}]
+        self.assertNotEqual(slicer.canonical_content_hash(self.FILES),
+                            slicer.canonical_content_hash(changed))
+
+    def test_content_hash_is_full_width(self) -> None:
+        self.assertEqual(len(slicer.canonical_content_hash(self.FILES)), 64)
+
+    def test_content_hash_survives_a_missing_fingerprint(self) -> None:
+        """A file the kernel could not read must not crash the hash."""
+        slicer.canonical_content_hash([{"path": "x.py"}])
+
+    def test_file_fingerprint_is_full_sha256(self) -> None:
+        d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        f = d / "x.py"
+        f.write_text("print(1)\n", encoding="utf-8")
+        fp = slicer.SecurityKernel.compute_file_fingerprint(f)
+        self.assertEqual(len(fp["sha256"]), 64,
+                         "an 8-hex fingerprint is 32 bits and can collide")
+        self.assertEqual(fp["sha1"], fp["sha256"][:8],
+                         "short key retained for older readers")
+
+    def test_fingerprint_timestamps_are_utc(self) -> None:
+        d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        f = d / "y.py"
+        f.write_text("x = 1\n", encoding="utf-8")
+        self.assertTrue(
+            slicer.SecurityKernel.compute_file_fingerprint(f)["mtime_iso"]
+            .endswith("+00:00"))
 
 
 class TestRobustness(unittest.TestCase):

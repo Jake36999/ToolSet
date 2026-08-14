@@ -90,7 +90,12 @@ CREATE TABLE IF NOT EXISTS repos (
     -- Seeded from repos.json, then refined by run_runtime_trace. These were
     -- previously added by hand to a live database, so a rebuild silently dropped
     -- them and every downstream reader broke on a missing column.
-    trace_status TEXT, trace_note TEXT, traced_at TEXT
+    trace_status TEXT, trace_note TEXT, traced_at TEXT,
+    -- Provenance of the analysis this store was built from: which
+    -- inputs (content_hash), which analyser (slicer/cache version),
+    -- and when. Recorded so a store can answer 'is this current?'
+    -- without re-deriving it from artefact mtimes.
+    content_hash TEXT, slicer_version TEXT, bundle_generated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_nodes_repo_tier ON nodes(repo, tier);
 CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(repo, source_file);
@@ -373,14 +378,18 @@ class TierStoreBuilder:
             note = meta.trace_note
         except Exception:
             status, note = "unknown", ""
+        bmeta = bundle.get("meta") or {}
         cur.execute(
             "INSERT OR REPLACE INTO repos (repo, root_path, bundle_hash, bundle_path,"
-            " built_at, tier1_nodes, tier2_nodes, trace_status, trace_note) "
-            "VALUES (?,?,?,?,?,?,?,?,?)", (
+            " built_at, tier1_nodes, tier2_nodes, trace_status, trace_note,"
+            " content_hash, slicer_version, bundle_generated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (
                 repo, str(root), (bundle.get("verification") or {}).get("bundle_hash"),
                 str(bundle_path),
                 datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), t1, t2,
-                status, note))
+                status, note,
+                bmeta.get("content_hash"), bmeta.get("slicer_version"),
+                bmeta.get("generated_at")))
         self.con.commit()
 
         return {"repo": repo, "tier1": t1, "tier2": t2, "edges": len(edge_rows),

@@ -69,7 +69,31 @@ MAX_WORKERS_LIMIT = 32
 # a logic change with an unchanged key silently replays the old analysis -
 # a fixed slicer produced byte-identical stale bundles until this was raised.
 AST_CACHE_VERSION = "agnostic-stage4-v7.3-classify-dynamism"
-BUNDLE_SCHEMA_VERSION = "agnostic_bundle_v7.0_phase6"
+BUNDLE_SCHEMA_VERSION = "agnostic_bundle_v7.3_phase6"
+
+
+def canonical_content_hash(files: List[Dict[str, Any]]) -> str:
+    """Identity of the *inputs* a bundle was built from.
+
+    Adopted from `notebook_packager_v4.py`, which had the better idea: hash a
+    sorted list of `(path, size, sha256)` rather than the rendered output. That
+    makes the digest independent of key ordering, of serialisation details, and
+    of when the run happened - so a timestamp can be recorded alongside it
+    instead of being suppressed to protect reproducibility.
+
+    Two bundles with the same content_hash were built from byte-identical inputs.
+    Whether they were built by the same *analyser* is a separate question, which
+    is why `slicer_version` and `ast_cache_version` are recorded next to it - a
+    lesson from the rebuild that silently replayed a stale cache.
+    """
+    payload = [
+        {"path": str(f.get("path", "")),
+         "size_bytes": int((f.get("fingerprint") or {}).get("size_bytes", 0) or 0),
+         "sha256": str((f.get("fingerprint") or {}).get("sha256", ""))}
+        for f in sorted(files, key=lambda e: str(e.get("path", "")))
+    ]
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 SLICER_VERSION = "v7.0"
 
 DEFAULT_SYSTEM_PURPOSE = "General software system."
@@ -124,7 +148,8 @@ class ScanStats(TypedDict):
     skipped_by_ext: Dict[str, int]
 
 class FileFingerprint(TypedDict):
-    sha1: str
+    sha256: str
+    sha1: str          # retained as a short prefix for older readers
     mtime_iso: str
     size_bytes: int
 
@@ -142,24 +167,35 @@ class SecurityKernel:
 
     @staticmethod
     def compute_file_fingerprint(filepath: pathlib.Path) -> FileFingerprint:
+        """Full sha256 per file.
+
+        This was `sha1(...)[:8]` - 32 bits. Across the 2,224 files in one store
+        that is roughly a 0.06% chance of a collision: small, but a fingerprint
+        that can collide is not a fingerprint, and it is the value used to decide
+        whether a file changed. `sha1` is kept as a key alongside it so older
+        readers do not break.
+        """
         try:
-            sha1_hash = hashlib.sha1()
+            sha256_hash = hashlib.sha256()
             with open(filepath, 'rb') as f:
                 while True:
                     chunk = f.read(8192)
                     if not chunk:
                         break
-                    sha1_hash.update(chunk)
-            
-            sha1_str = sha1_hash.hexdigest()[:8]
+                    sha256_hash.update(chunk)
+
+            sha256_str = sha256_hash.hexdigest()
             mtime = os.path.getmtime(filepath)
-            mtime_iso = datetime.datetime.fromtimestamp(mtime).isoformat()
+            mtime_iso = datetime.datetime.fromtimestamp(
+                mtime, tz=datetime.timezone.utc).isoformat()
             size_bytes = filepath.stat().st_size
-            
-            return {"sha1": sha1_str, "mtime_iso": mtime_iso, "size_bytes": size_bytes}
+
+            return {"sha256": sha256_str, "sha1": sha256_str[:8],
+                    "mtime_iso": mtime_iso, "size_bytes": size_bytes}
         except Exception as e:
             logger.warning(f"Cannot compute fingerprint for {filepath}: {e}")
-            return {"sha1": "unknown", "mtime_iso": "unknown", "size_bytes": 0}
+            return {"sha256": "unknown", "sha1": "unknown",
+                    "mtime_iso": "unknown", "size_bytes": 0}
 
     @staticmethod
     def is_binary(filepath: str, ignore_exts: List[str], scan_bytes: int = 2048) -> bool:
@@ -690,9 +726,10 @@ class WorkspacePackager:
         self.files_registry: List[Dict[str, Any]] = []
         self.syntax_errors: List[str] = []
         self.bundle_hash: Optional[str] = None
+        self.content_hash: Optional[str] = None
         self.scan_stats: ScanStats = {"bundled": 0, "skipped": 0, "errors": 0, "skipped_details": {"binary_or_ext": 0, "oversize": 0, "outside_base": 0, "recursive_bundle": 0}, "skipped_by_ext": {}}
         
-        self.timestamp = "DETERMINISTIC_BUILD" if deterministic else datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        self.timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.ast_cache = ASTCache(cache_dir=self.base_path / ".cache" / "semantic_ast", enabled=ast_cache_enabled)
 
     def _looks_like_formatter_output(self, content: str) -> bool:
@@ -1236,12 +1273,26 @@ class WorkspacePackager:
                     "metadata": summary if summary and not summary.get("slices") else None
                 })
 
+            # Computed from the file registry, not the rendered payload, so it
+            # is stable across formatting and key-order changes.
+            self.content_hash = canonical_content_hash(self.files_registry)
+
             payload: Dict[str, Any] = {
                 "meta": {
                     "project": self.project_name,
                     "bundle_schema_version": BUNDLE_SCHEMA_VERSION,
                     "system_purpose": self.system_purpose,
-                    "generated_at": None if self.deterministic else self.timestamp,
+                    # Provenance is recorded unconditionally. It used to be
+                    # `None if self.deterministic`, trading away the answer to
+                    # "when was this made?" to keep the bundle reproducible - and
+                    # the store had to recover trace dates from coverage artefact
+                    # mtimes because of it. The two do not actually conflict:
+                    # `content_hash` below covers the *inputs*, so the timestamp
+                    # can sit beside it without ever entering the digest.
+                    "generated_at": self.timestamp,
+                    "slicer_version": BUNDLE_SCHEMA_VERSION,
+                    "ast_cache_version": AST_CACHE_VERSION,
+                    "content_hash": self.content_hash,
                     "deterministic": self.deterministic,
                     "stats": self.scan_stats,
                     "agent_context": {"role": self.agent_role, "task": self.agent_task, "target": self.agent_target or self.focus_target},

@@ -4,9 +4,8 @@ Written 2026-08-14. Tests live in
 [`aletheia_toolchain/tests/test_semantic_slicer.py`](../aletheia_toolchain/tests/test_semantic_slicer.py)
 (41 tests, 2 marked `expectedFailure`).
 
-> **Status: DEFECT-1 through DEFECT-4 are fixed and the store rebuilt.**
-> Cross-file call edges went from **0 to 10,991**; see §6. Only DEFECT-5
-> (provenance) remains open — it is a bundle-format change, not a bug.
+> **Status: all five defects are fixed.** Cross-file call edges went from
+> **0 to 10,991**; see §6. 52 slicer tests, none expected to fail.
 
 `semantic_slicer_v7.0.py` produces every slice boundary, risk score, call edge and
 flow claim in the code-intelligence store. Nothing tested it until now. Its output
@@ -111,13 +110,36 @@ moved MEDIUM → LOW on rebuild.
 ### DEFECT-5 — Provenance is deliberately incomplete (design trade-off)
 
 `"generated_at": None if self.deterministic else self.timestamp` — in deterministic
-mode, which is the mode used, the bundle records no time at all. That is why
-`traced_at` in the store had to be recovered from coverage artefact mtimes rather than
-read from the bundle.
+mode, which is the mode used, the bundle recorded no time at all. Reproducibility was
+bought by discarding the answer to "when was this built?".
 
-File fingerprints are `sha1(...)[:8]` — 32 bits. Across 2,224 files the collision
+File fingerprints were `sha1(...)[:8]` — 32 bits. Across 2,224 files the collision
 probability is around 0.06%: small, but a fingerprint that can collide is not a
 fingerprint.
+
+**Fixed, by adopting `notebook_packager_v4`'s primitive.** The two never actually
+conflicted:
+
+- `content_hash` is a full sha256 over the sorted `(path, size_bytes, sha256)` of the
+  inputs. It is independent of key ordering, of serialisation, and of the clock — so
+  the timestamp can sit beside it without ever entering the digest.
+- `generated_at` is now always a real UTC timestamp, alongside `slicer_version` and
+  `ast_cache_version`. Those last two exist because of the stale-cache incident: two
+  bundles with the same `content_hash` were built from identical inputs, but whether
+  they were built by the same *analyser* is a separate question that now has an
+  answer in the artefact.
+- Per-file fingerprints are full sha256 (the 8-char value is retained under the old
+  `sha1` key so existing readers keep working), and mtimes are UTC rather than naive
+  local time.
+
+`--deterministic` still guarantees byte-identical bundles apart from the generation
+timestamp line. The pre-existing test asserting raw byte-identity was passing only
+when both runs landed in the same second — it now normalises that one line and
+additionally asserts the bundle hash is stable, which is the guarantee that matters.
+
+The store carries this through: `repos.content_hash`, `repos.slicer_version` and
+`repos.bundle_generated_at`. Backfilled surgically rather than by rebuilding, since a
+rebuild would have discarded 8,963 observations to populate three columns.
 
 ---
 

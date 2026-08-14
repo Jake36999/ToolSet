@@ -9,6 +9,7 @@ of unit tests import the module directly where subprocess overhead would be wast
 import csv
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -116,8 +117,20 @@ class TestV6FlagPreservation(unittest.TestCase):
             self.assertTrue(out.exists())
             self.assertIn("LAYER 1", out.read_text(encoding="utf-8"))
 
-    def test_deterministic_flag_omits_timestamp(self):
-        """Two --deterministic runs of the same file must produce identical bundles."""
+    def test_deterministic_flag_produces_identical_bundles(self):
+        """Two --deterministic runs of the same file must produce identical bundles,
+        apart from the line recording when the run happened.
+
+        The generation timestamp is now always written — determinism is carried by
+        the content hash, which is taken over the sorted (path, size, sha256) of the
+        inputs and so never sees the clock. Everything else must still match byte
+        for byte, which is what makes two bundles diffable.
+
+        The timestamp line is normalised rather than ignored: comparing raw text
+        would pass or fail depending on whether the two runs happened to land in the
+        same second, which is a flake rather than a check.
+        """
+        stamp = re.compile(r"^# Generated: .*$", re.M)
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
             py = _make_py_file(tmp)
@@ -126,10 +139,10 @@ class TestV6FlagPreservation(unittest.TestCase):
             _run([str(py), "--deterministic", "-o", str(out1), "--base-dir", str(tmp)])
             _run([str(py), "--deterministic", "-o", str(out2), "--base-dir", str(tmp)])
             self.assertTrue(out1.exists(), "First deterministic run did not produce output")
-            self.assertEqual(
-                out1.read_text(encoding="utf-8"),
-                out2.read_text(encoding="utf-8"),
-            )
+            a = stamp.sub("# Generated: <normalised>", out1.read_text(encoding="utf-8"))
+            b = stamp.sub("# Generated: <normalised>", out2.read_text(encoding="utf-8"))
+            self.assertEqual(a, b)
+            self.assertIn("# Bundle Hash:", a, "the reproducible identity must be present")
 
     def test_focus_flag_parses(self):
         with tempfile.TemporaryDirectory() as td:
@@ -357,22 +370,42 @@ class TestConfigProfileIntegration(unittest.TestCase):
             self.assertIn("source.py", content)
             self.assertNotIn("readme.md", content)
 
-    def test_profile_deterministic_default_applies(self):
-        """Profile deterministic:true must produce a DETERMINISTIC_BUILD timestamp."""
+    def test_profile_deterministic_produces_a_stable_bundle_hash(self):
+        """Deterministic means *reproducible from the same inputs*.
+
+        This used to assert the literal string DETERMINISTIC_BUILD, because the
+        timestamp was replaced by that sentinel to keep bundles byte-identical —
+        which bought reproducibility by throwing away the answer to "when was
+        this made?", and the store had to recover trace dates from artefact
+        mtimes as a result.
+
+        The bundle now records a real UTC timestamp *and* a content hash taken
+        over the sorted (path, size, sha256) of its inputs, so the timestamp
+        never enters the digest. That is the guarantee worth testing, and it is
+        stronger than the sentinel was: two runs over unchanged sources must
+        agree on the hash even though they disagree on the clock.
+        """
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
             py = _make_py_file(tmp)
             cfg = self._write_config(tmp, {"deterministic": True})
-            out = tmp / "bundle.txt"
-            result = _run([
-                str(py),
-                "--config", str(cfg),
-                "--task-profile", "test_profile",
-                "-o", str(out),
-                "--base-dir", str(tmp),
-            ])
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("DETERMINISTIC_BUILD", out.read_text(encoding="utf-8"))
+            hashes = []
+            for i in range(2):
+                out = tmp / f"bundle{i}.txt"
+                result = _run([
+                    str(py),
+                    "--config", str(cfg),
+                    "--task-profile", "test_profile",
+                    "-o", str(out),
+                    "--base-dir", str(tmp),
+                ])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text = out.read_text(encoding="utf-8")
+                match = re.search(r"# Bundle Hash: (\S+)", text)
+                self.assertIsNotNone(match, "bundle must carry a hash")
+                hashes.append(match.group(1))
+            self.assertEqual(hashes[0], hashes[1],
+                             "same inputs must produce the same bundle hash")
 
     def test_profile_max_file_size_skips_oversize_files(self):
         """A very small max_file_size in profile must cause large files to be skipped."""
