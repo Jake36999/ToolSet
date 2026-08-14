@@ -26,7 +26,7 @@ measurements.
 | `graphify` | AST graph, Louvain communities, doc↔code links | Anything about runtime |
 | `semantic_slicer_v7.0.py` | Slices, risk scores, reconstructed flow, state mutations | Whether any of it executes |
 | `coverage.py` | Line-level execution, per real test run | Execution *order* |
-| nomic + Chroma | Similarity retrieval over 22,957 nodes | Importance, correctness, reachability |
+| nomic + Chroma | Similarity retrieval over 22,963 nodes | Importance, correctness, reachability |
 | SQLite | Canonical facts, filterable | Fuzzy matching |
 | Obsidian | Human-readable publishing | Being a database |
 
@@ -46,14 +46,20 @@ chroma/        768-dim embeddings, one collection per repository
 
 | Measure | Value |
 |---|---:|
-| Rows in store | 22,957 |
-| **Distinct nodes** (duplicates excluded) | **18,890** |
-| Tier-1 files / tier-2 slices | 2,224 / 16,666 |
-| Dependency edges | 18,019 |
-| Reconstructed flow steps | 6,143 |
-| State mutations | 86,549 |
+| Rows in store | 22,963 |
+| **Distinct nodes** (duplicates excluded) | **18,896** |
+| Tier-1 files / tier-2 slices | 2,224 / 16,672 |
+| Dependency edges | 32,764 |
+| ...of which cross-file | 10,991 |
+| Reconstructed flow steps | 25,654 |
+| State mutations | 86,612 |
 | Slicer-declared uncertainties | 491 |
-| Embeddings | 22,957 across 7 collections |
+| Embeddings | 22,963 across 7 collections |
+
+Figures are from the rebuild of 2026-08-14, after the five slicer defects in
+[`semantic-slicer-assessment.md`](semantic-slicer-assessment.md) were fixed. The
+edge and flow counts roughly doubled because cross-file call resolution was broken
+until then: the store held **0 cross-file edges out of 18,019**.
 
 ## 4. Six principles, each earned
 
@@ -67,10 +73,10 @@ This is not fastidiousness. Measured across the six traceable repositories:
 
 | Slicer's static claim | Slices | Observed | Rate |
 |---|---:|---:|---:|
-| HIGH | 1,538 | 237 | **15.4%** |
-| MEDIUM | 2,794 | 2,083 | 74.6% |
-| LOW | 660 | 371 | 56.2% |
-| no static position | 10,407 | 6,198 | 59.6% |
+| HIGH | 2,825 | 496 | **17.6%** |
+| MEDIUM | 4,432 | 3,442 | 77.7% |
+| LOW | 841 | 504 | 59.9% |
+| no static position | 7,307 | 4,521 | 61.9% |
 
 **The highest-confidence band is the least likely to have run.** The inversion holds
 in 6 of 6 repositories individually, so it is not a mix artifact. The cause was found
@@ -80,6 +86,12 @@ slices are the test files themselves. A straight-line script is simultaneously t
 easiest thing to trace statically and the least likely thing for pytest to invoke.
 
 Collapsing these into one score would have pointed effort at precisely the wrong code.
+
+One plausible explanation for the inversion turned out to be wrong, and is recorded
+because it was tested. The slicer could not resolve calls across file boundaries, so
+it seemed likely that some of the gap was blindness rather than reality. Fixing it
+moved HIGH from 15.4% to 17.6% — about two points. The inversion is essentially all
+the script-versus-test property.
 
 ### 4.2 Isolation is structural, not a filter
 
@@ -143,7 +155,7 @@ The zero was real — but that was established, not assumed.
 
 ### Runtime
 
-**8,889 of 15,399** traceable slices (57.7%) were observed executing. **6,198** of
+**8,963 of 15,405** traceable slices (58.2%) were observed executing. **4,521** of
 those had no statically reconstructed execution position at all — for that population,
 coverage is the only evidence they run.
 
@@ -171,8 +183,7 @@ slice in its top 10 of 3,690 candidates, keyword search only the right file in i
 
 ### Untested surface
 
-**5,214** non-test slices across 611 files have never been observed running (365
-CRITICAL, 723 HIGH risk). The uncomfortable entry at the top of that list is
+**5,146** non-test slices across 611 files have never been observed running. The uncomfortable entry at the top of that list is
 `semantic_slicer_*.py` — the tool that produced every slice boundary, risk score and
 flow claim in this store. Its output is cross-checked against coverage, which is real
 corroboration, but nothing tests the slicer itself.
@@ -215,9 +226,9 @@ reason the test suite is weighted the way it is.
 
 | | |
 |---|---|
-| Package | `aletheia_toolchain/code_intelligence/`, 17 modules |
+| Package | `aletheia_toolchain/code_intelligence/`, 18 modules |
 | Pipeline | 9 steps, dependency-ordered, `--check` reports without building |
-| Tests | 328 passing (289 pre-existing + 39 new) |
+| Tests | 380 passing (289 pre-existing + 91 new, incl. 52 for the slicer) |
 | Vault | 553 visible notes: 15 cross-repo summaries, 180 Jarvis components, 78 ToolSet components |
 
 **Open, and blocked on something other than effort:**
@@ -225,4 +236,5 @@ reason the test suite is weighted the way it is.
 - `network_management` needs a trace from its second machine; nothing local will do.
 - `remember_me` component notes would add ~947 files to the vault. Registered and
   one command away, deliberately not run.
-- The slicer that underpins the store remains untested.
+- ~~The slicer that underpins the store remains untested.~~ Tested and fixed;
+  see [`semantic-slicer-assessment.md`](semantic-slicer-assessment.md).

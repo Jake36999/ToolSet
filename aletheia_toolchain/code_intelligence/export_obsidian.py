@@ -476,6 +476,13 @@ def main() -> None:
 
     # ------------------------------------------------------------------- index
     t = "Code Intelligence Index"
+    # Provenance, read from the store rather than the clock: the notes describe an
+    # analysis run, and "when was that run" is a fact about the data, not about
+    # when someone happened to re-export it.
+    prov = con.execute("SELECT MAX(bundle_generated_at) a, MAX(slicer_version) v "
+                       "FROM repos").fetchone()
+    analysed_at = (prov["a"] or "")[:10] or "an unrecorded date"
+    slicer_ver = prov["v"] or "unknown"
     b = [fm(t, "moc", ["index", "runtime", "repo-graph"], [],
             ["Efforts Index"]),
          f"# {t}\n\n",
@@ -484,9 +491,13 @@ def main() -> None:
          f"stacks contains, how much of it was **observed running** rather than merely "
          f"reconstructed, and where the measurements can and cannot be trusted.\n\n",
          "> [!info] Provenance\n"
-         "> Generated from `D:\\work\\tier_store\\store.sqlite`, which is built from static "
-         "slicer bundles and upgraded with `coverage.py` observations from real test runs. "
-         "Regenerable — do not hand-edit; edit the source and re-export.\n\n",
+         "> Generated from the tier store, which is built from static slicer bundles "
+         "and upgraded with `coverage.py` observations from real test runs. "
+         "Regenerable — do not hand-edit; edit the source and re-export.\n>\n"
+         f"> Analysis run **{analysed_at}** using slicer `{slicer_ver}`. Each "
+         "repository's bundle carries a content hash over the sorted "
+         "`(path, size, sha256)` of its inputs, so two bundles with the same hash "
+         "were built from byte-identical sources.\n\n",
          "## Start here\n\n"
          "- [[Code Intelligence Glossary]]\n"
          "- [[Code Intelligence - Runtime Coverage]] — what actually runs, per repository\n"

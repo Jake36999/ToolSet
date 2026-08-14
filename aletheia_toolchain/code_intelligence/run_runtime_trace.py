@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -240,9 +241,18 @@ def main() -> None:
             # so its coverage is a floor rather than nothing - `traced_partial`
             # says exactly that, and keeps it distinct from a clean run.
             status = "traced" if res.get("returncode") == 0 else "traced_partial"
-            tail = " | ".join(res.get("tail", []))[:200]
+            # Pull pytest's own result line rather than the raw tail. The tail
+            # carries "====" banners and truncated tracebacks, which end up
+            # verbatim in a published vault note - readable output is part of
+            # the artefact, not a nicety applied later.
+            outcome = ""
+            for line in reversed(res.get("tail", [])):
+                if re.search(r"\b\d+ (passed|failed|error)", line):
+                    outcome = re.sub(r"\s+", " ", line).strip(" =")
+                    break
             note = (f"{res.get('files_covered', 0)} files covered in "
-                    f"{res.get('elapsed_s')}s. {tail}")
+                    f"{res.get('elapsed_s')}s"
+                    + (f"; {outcome}" if outcome else ""))
             con = sqlite3.connect(STORE / "store.sqlite")
             con.execute("UPDATE repos SET trace_status=?, trace_note=? WHERE repo=?",
                         (status, note, slug))
