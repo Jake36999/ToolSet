@@ -37,7 +37,7 @@ MAX_LIST = 25
 
 
 def fm(title: str, ntype: str, tags: list[str], related: list[str],
-       maps: list[str]) -> str:
+       maps: list[str], extra: dict | None = None) -> str:
     def block(name, items):
         if not items:
             return f"{name}: []\n"
@@ -55,6 +55,10 @@ def fm(title: str, ntype: str, tags: list[str], related: list[str],
             "source_type: graph-export\n"
             "enrichment_status: in-progress\n"
             "sensitivity: medium\n"
+            # Extra keys carry the epistemic status of the note's claims, so a
+            # vault query can separate what a person asserted from what the
+            # pipeline derived without reading the prose.
+            + "".join(f"{k}: {v}\n" for k, v in (extra or {}).items())
             + block("related", related) + block("maps", maps) + "---\n\n")
 
 
@@ -235,7 +239,7 @@ def build(repo_slug: str, out_dir: Path, con: sqlite3.Connection,
     # pass rather than per note.
     described: dict[str, dict] = {}
     for f in files:
-        described[f["source_file"]] = describe(r.root, f["source_file"])
+        described[f["source_file"]] = describe(r.root, f["source_file"], repo_slug)
 
     muts: dict[str, set[str]] = {}
     for m in con.execute("SELECT file_path, variable FROM mutations WHERE repo=?",
@@ -278,10 +282,20 @@ def build(repo_slug: str, out_dir: Path, con: sqlite3.Connection,
         role = derive_role(bool(f["is_entry_point"]), len(rdeps), len(deps),
                            bool(f["is_test"]))
 
+        desc = described.get(sf) or {}
+        status = desc.get("status", "unstated")
+        extra = {"purpose_status": status}
+        if desc.get("source"):
+            extra["purpose_source"] = json.dumps(desc["source"])
+        if desc.get("confirmed"):
+            extra["purpose_confirmed_at"] = desc["confirmed"]["stated_at"]
+            extra["purpose_confirmed_by"] = json.dumps(desc["confirmed"]["stated_by"])
+
         b = [fm(title, "knowledge",
-                ["component", repo_slug.replace("_", "-"), "repo-graph"]
+                ["component", repo_slug.replace("_", "-"), "repo-graph",
+                 f"purpose/{status}"]
                 + (["test-suite"] if f["is_test"] else []),
-                [index_name], [index_name]),
+                [index_name], [index_name], extra),
              f"# {title}\n\n"]
 
         # ---- what it is for, before what it is made of --------------------
@@ -289,22 +303,46 @@ def build(repo_slug: str, out_dir: Path, con: sqlite3.Connection,
         # than an `ls`: they still have to open the file to learn what it does,
         # which makes the note redundant. Purpose comes first, and it is quoted
         # from the author - a docstring or a document - never composed here.
-        desc = described.get(sf) or {}
-        stated = desc.get("purpose")
-        head = desc.get("headline")
-        from_doc = head["says"] if head else None
-        if stated:
-            b.append(f"> [!abstract] What it is for\n> {stated}\n>\n"
-                     f"> — the file's own module docstring.\n\n")
-        elif from_doc:
-            src = head["doc"]
-            b.append(f"> [!abstract] What it is for\n> {from_doc}\n>\n"
-                     f"> — from `{src}`. The file itself states no purpose.\n\n")
+        # The callout type encodes the status, so the standing of the claim is
+        # visible before the claim is read. `confirmed` is the only one a person
+        # has stood behind; the rest are quotations chosen by a heuristic, or
+        # nothing at all.
+        if status == "confirmed":
+            c = desc["confirmed"]
+            b.append(f"> [!success] What it is for — confirmed\n> {desc['text']}\n>\n"
+                     f"> — stated by **{c['stated_by']}** on {c['stated_at'][:10]}. "
+                     f"A person asserted this; it is not pipeline output.\n")
+            if c.get("note"):
+                b.append(f">\n> *Why the previous description was wrong:* {c['note']}\n")
+            if c.get("previous"):
+                b.append(f">\n> Corrected {len(c['previous'])} time(s) before this.\n")
+            b.append("\n")
+        elif status == "authored":
+            b.append(f"> [!abstract] What it is for — from the source\n"
+                     f"> {desc['text']}\n>\n"
+                     f"> — the file's own module docstring. Written by the author, "
+                     f"but nobody has confirmed it is still true.\n\n")
+        elif status == "documented":
+            b.append(f"> [!abstract] What it is for — quoted from documentation\n"
+                     f"> {desc['text']}\n>\n"
+                     f"> — from `{desc['source']}`. The words are the author's; "
+                     f"*which* sentence to quote was chosen by a heuristic, so treat "
+                     f"this as a lead rather than a definition.\n\n")
         else:
             b.append("> [!question] No stated purpose\n"
-                     "> This file carries no module docstring and no document "
-                     "describes it. What it does has to be read from the code — "
-                     "which is itself a finding, not a gap in this note.\n\n")
+                     "> No module docstring, and no document describes this file. "
+                     "What it does has to be read from the code — which is a finding "
+                     "about the documentation, not a gap in this note.\n\n")
+        if status != "confirmed":
+            b.append(f"> [!tip]- Found this wrong?\n"
+                     f"> ```bash\n"
+                     f"> python -m code_intelligence.roles confirm --repo {repo_slug} "
+                     f"\\\n>     --file \"{sf}\" --role \"<what it actually does>\" "
+                     f"--by \"<you>\"\n"
+                     f"> ```\n"
+                     f"> Then re-export. A confirmed role outranks anything the "
+                     f"pipeline extracts, survives every rebuild, and is recorded "
+                     f"with your name and the date.\n\n")
 
         # ---- how it works, in the author's words --------------------------
         sym_docs = desc.get("symbols") or []

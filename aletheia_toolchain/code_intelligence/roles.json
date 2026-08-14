@@ -1,0 +1,4 @@
+{
+  "_comment": "Human-asserted roles. Read at export time and outranking anything the pipeline extracts or infers. Edit via `python -m code_intelligence.roles confirm`, or by hand - it is plain JSON.",
+  "roles": {}
+}

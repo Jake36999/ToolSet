@@ -28,6 +28,8 @@ import ast
 import re
 from pathlib import Path
 
+from . import roles
+
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist",
              "build", ".mypy_cache", ".pytest_cache", "site-packages",
              # Output of this toolchain and its neighbours. Reading our own
@@ -231,8 +233,13 @@ def is_about(mention: dict, rel_path: str) -> bool:
     return False
 
 
-def describe(root: Path, rel_path: str) -> dict:
-    """Everything that can be said about a file's purpose from stated sources."""
+def describe(root: Path, rel_path: str, repo: str | None = None) -> dict:
+    """Everything that can be said about a file's purpose, and how strongly.
+
+    Returns a `status` alongside the text, because the difference between "a
+    person asserted this" and "a heuristic picked this sentence" is the whole
+    point of publishing it. Statuses are ordered in `roles.STATUS_ORDER`.
+    """
     p = root / rel_path
     purpose = module_purpose(p) if p.suffix == ".py" else None
     mentions = doc_mentions(root, rel_path)
@@ -243,7 +250,24 @@ def describe(root: Path, rel_path: str) -> dict:
     mentions.sort(key=lambda m: (m.get("kind") != "table",))
     # Only mentions that are *about* the file may headline it.
     headline = next((m for m in mentions if is_about(m, rel_path)), None)
+
+    # A human assertion outranks everything the pipeline can extract or derive.
+    confirmed = roles.lookup(repo, rel_path) if repo else None
+    if confirmed:
+        status, text = "confirmed", confirmed["role"]
+        source = f"{confirmed['stated_by']}, {confirmed['stated_at'][:10]}"
+    elif purpose:
+        status, text, source = "authored", purpose, "the file's own module docstring"
+    elif headline:
+        status, text, source = "documented", headline["says"], headline["doc"]
+    else:
+        status, text, source = "unstated", None, None
+
     return {
+        "status": status,
+        "text": text,
+        "source": source,
+        "confirmed": confirmed,
         "purpose": purpose,
         "purpose_source": "module docstring" if purpose else None,
         "headline": headline,

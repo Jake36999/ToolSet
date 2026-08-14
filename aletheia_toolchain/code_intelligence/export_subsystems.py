@@ -209,10 +209,13 @@ def main() -> None:
                 link = names.get(x["source_file"])
                 cell = (f"[[{link}]]" if link and (out / f"{link}.md").exists()
                         else f"`{Path(x['source_file']).name}`")
-                d = describe(r.root, x["source_file"])
-                why = d["purpose"] or (d["headline"]["says"] if d["headline"] else "")
-                why = why.replace("|", "\\|")[:110] or "_not stated_"
-                b.append(f"| {cell} | {why} | {x['slices']} | {x['obs']} |\n")
+                d = describe(r.root, x["source_file"], slug)
+                why = (d["text"] or "").replace("|", "\\|")[:110] or "_not stated_"
+                # A tick marks a purpose a person stood behind, so the reader can
+                # see at a glance which rows are asserted and which are quotations
+                # a heuristic chose.
+                mark = " ✔" if d["status"] == "confirmed" else ""
+                b.append(f"| {cell} | {why}{mark} | {x['slices']} | {x['obs']} |\n")
             if len(mine) > 20:
                 tail = (f", listed in [[{r.display} Components]]"
                         if has_components else "")

@@ -161,6 +161,49 @@ Two things the note generator gets right that are easy to get wrong:
   Only state that outlives the call — module globals, attributes, container writes
   — is listed; locals are counted and named as bookkeeping.
 
+## Purpose: asserted versus derived
+
+Every stated purpose in the vault carries its provenance, because "a person said
+this" and "a heuristic picked this sentence" are different claims and must not
+look alike.
+
+| Status | Means | Who stands behind it |
+|---|---|---|
+| `confirmed` | A person or an agent working in the project asserted it | **Someone, by name and date** |
+| `authored` | The file's own module docstring | The author, at some past point |
+| `documented` | A project document describes it; a heuristic chose the sentence | Nobody — it is a lead |
+| `inferred` | Derived from graph position by this pipeline | Nobody |
+| `unstated` | Nothing found | — |
+
+The status appears three ways: as the note's callout type, as `purpose_status` in
+front matter (so a vault query can filter on it), and as a `purpose/<status>` tag.
+
+### Correcting a purpose
+
+When the stated purpose and the real role disagree — which is expected, since four
+of the five statuses are derived — the sequence is one command:
+
+```bash
+python -m code_intelligence.roles confirm --repo mark_xlviii --file core/model_router.py --role "The single boundary every text generation crosses" --by "jake" --note "the README lists features, not the invariant"
+```
+
+Then re-export. The note flips to `confirmed`, carries the name and UTC timestamp,
+and shows the `--note` as *why the previous description was wrong*.
+
+Three properties make this worth using rather than editing the note directly:
+
+- **It survives.** Notes are regenerated on every export and the tier store is
+  rebuilt from scratch; an edit to either is destroyed by the next run. The
+  register is version-controlled and read at export time.
+- **It keeps the history.** A superseded role is retained, not overwritten. A
+  wrong inference is evidence about where the pipeline misreads this codebase, and
+  deleting it loses the only signal that a heuristic needs attention.
+- **It refuses to be anonymous.** An empty role or an empty author raises. The
+  whole value of `confirmed` is that someone is behind it.
+
+`python -m code_intelligence.roles list` shows every confirmation and how many
+times each has been corrected.
+
 ## Vault hygiene
 
 The visible vault is **finished `.md` summaries a person would read**. Anything a
