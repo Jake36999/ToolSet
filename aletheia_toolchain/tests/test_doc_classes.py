@@ -92,6 +92,46 @@ class TestOverrides(unittest.TestCase):
         self.assertEqual(doc_classes.classify(name, repo="quantule_mapper"),
                          "external-theory")
 
+class TestVendoredDocumentation(unittest.TestCase):
+    """Documentation belonging to a dependency describes someone else's code.
+
+    Basenames collide across projects, so a vendored document was supplying the
+    purpose for the wrong project's file entirely: `aletheia_tool_core/
+    __init__.py` was described by a vendored note about `headroom/transforms/
+    __init__.py`, and a network_management file by sozu-main's Rust LIFECYCLE.md.
+    102 mentions across two repositories came from third-party trees.
+    """
+
+    def test_archive_extractions_are_vendored(self) -> None:
+        for p in ("3rd-party-tools/awesome-claude-skills-master/x/README.md",
+                  "Additional Services/wazuh-main/docs/ref.md",
+                  "Wi-Fi Sensing/RuView-main/RuView-main/docs/adr/ADR-009.md"):
+            self.assertTrue(doc_classes.is_vendored(p), p)
+
+    def test_vendor_and_dependency_trees(self) -> None:
+        for p in ("x/vendor/grpc/GOVERNANCE.md", "third_party_research/report.md",
+                  "node_modules/pkg/README.md", "app/site-packages/lib/doc.md"):
+            self.assertTrue(doc_classes.is_vendored(p), p)
+
+    def test_our_own_documentation_is_not_vendored(self) -> None:
+        for p in ("docs/architecture.md", "gravity_maturity/TG_B2_RESULTS.md",
+                  "README.md", "docs/superpowers/plans/2026-07-23-x.md"):
+            self.assertFalse(doc_classes.is_vendored(p), p)
+
+
+class TestDirectoryConventions(unittest.TestCase):
+    """Placement classifies as strongly as filename."""
+
+    def test_plans_specs_and_adrs_are_designs(self) -> None:
+        for p in ("docs/superpowers/plans/2026-07-23-mark-vram-admission.md",
+                  "docs/superpowers/specs/2026-07-06-design.md",
+                  "docs/adr/ADR-009-rvf-wasm.md"):
+            self.assertEqual(doc_classes.classify(p), "rfc-design", p)
+
+    def test_workflow_logs_are_static(self) -> None:
+        self.assertEqual(doc_classes.classify("docs/workflow-log-2026-07-20.md"),
+                         "static-log")
+
 
 if __name__ == "__main__":
     unittest.main()

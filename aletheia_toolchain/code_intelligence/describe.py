@@ -245,6 +245,11 @@ class DocIndex:
             # One classification per document, not per mention. A superseded
             # document should not inform a current note at all.
             rel = doc.relative_to(root).as_posix()
+            # Documentation belonging to a dependency describes someone else's
+            # code, and basenames collide across projects - so it was supplying
+            # purposes for the wrong project's files entirely.
+            if doc_classes.is_vendored(rel):
+                continue
             cls = doc_classes.classify(rel, text, repo)
             if doc_classes.excluded(cls):
                 continue

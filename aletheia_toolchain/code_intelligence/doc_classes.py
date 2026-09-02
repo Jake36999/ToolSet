@@ -31,6 +31,22 @@ from pathlib import Path
 
 OVERRIDES = Path(__file__).with_name("doc_classes.json")
 
+# Documentation belonging to a *different* project that happens to sit inside this
+# one: vendored dependencies, GitHub archive extractions, research copies. It
+# describes someone else's code, and file basenames collide across projects - so
+# `aletheia_tool_core/__init__.py` was given a purpose from a vendored document
+# about `headroom/transforms/__init__.py`, and a network_management file from
+# sozu-main's Rust LIFECYCLE.md. Same class of error as reading our own generated
+# reports, but sourced from a third party rather than from ourselves.
+VENDORED = re.compile(
+    r"(^|/)(vendor|vendored|third_party\w*|3rd[-_]party[\w-]*|node_modules"
+    r"|site-packages|bower_components|\.?venv|[\w.]+-(main|master))(/|$)", re.I)
+
+
+def is_vendored(rel_path: str) -> bool:
+    """Is this document part of a dependency rather than of this project?"""
+    return bool(VENDORED.search(str(rel_path).replace("\\", "/")))
+
 # May a document of this class supply the single headline purpose for a file?
 # `unclassified` is permitted deliberately: it is the default for repositories
 # with no convention at all, and excluding it would silence them entirely.
@@ -58,10 +74,15 @@ _RULES: list[tuple[str, re.Pattern]] = [
         r"(^|/)(theory_synthesis|irer_archive|provenance)/"
         r"|declaration[_ ]of[_ ]intellectual|_declaration", re.I)),
     ("static-log", re.compile(
-        r"handoff|handover|ledger|manifest|snapshot|_register|coverage_register"
+        r"(^|/)(logs?|journals?)/|workflow[-_]log|dev[-_]log"
+        r"|handoff|handover|ledger|manifest|snapshot|_register|coverage_register"
         r"|_audit\b|audit_|frozen", re.I)),
     ("rfc-design", re.compile(
-        r"\brfc\b|_rfc|design_contract|_design|_plan\b|plan\.md|proposal"
+        # Directory placement counts as much as the filename:
+        # `docs/superpowers/plans/2026-07-23-mark-vram-admission.md` is a plan and
+        # nothing in its name says so.
+        r"(^|/)(plans?|specs?|designs?|proposals?|rfcs?|adr)/"
+        r"|\brfc\b|_rfc|design_contract|_design|_plan\b|plan\.md|proposal"
         r"|_spec\b|spec\.md|roadmap_draft", re.I)),
     ("result-log", re.compile(
         r"_results|_result\b|results\.md|_findings?|_diagnostic|_dossier"
