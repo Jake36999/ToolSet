@@ -206,6 +206,43 @@ class TestDocIndexEquivalence(unittest.TestCase):
         idx = describe.DocIndex(self.root, ["core/router.py"])
         self.assertTrue(idx.get(r"core\router.py"))
 
+class TestSelfNamingDocstrings(unittest.TestCase):
+    """A docstring that opens with the file's own path states nothing.
+
+    Published as a purpose it reads as a confident claim carrying no
+    information, which is worse than an honest "not stated". Skipping that
+    paragraph also *recovers* the real purpose sitting behind it - 22 files
+    across two repositories had one.
+    """
+
+    def setUp(self) -> None:
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def _py(self, body: str, name: str = "physics.py") -> Path:
+        p = self.d / name
+        p.write_text(body, encoding="utf-8")
+        return p
+
+    DOC = '"""{first}\n\nSolves the field equations.\n"""\n'
+
+    def test_path_only_first_paragraph_is_skipped(self) -> None:
+        p = self._py(self.DOC.format(first="jax_scout/physics.py"))
+        self.assertEqual(describe.module_purpose(p), "Solves the field equations.")
+
+    def test_bare_name_first_paragraph_is_skipped(self) -> None:
+        p = self._py(self.DOC.format(first="physics.py"))
+        self.assertEqual(describe.module_purpose(p), "Solves the field equations.")
+
+    def test_a_docstring_that_is_only_the_name_yields_nothing(self) -> None:
+        self.assertIsNone(describe.module_purpose(self._py('"""physics.py"""\n')))
+
+    def test_a_real_purpose_starting_with_the_name_is_kept(self) -> None:
+        """Only a paragraph that is *nothing but* the name is discarded."""
+        p = self._py('"""physics.py solves the field equations."""\n')
+        self.assertEqual(describe.module_purpose(p),
+                         "physics.py solves the field equations.")
+
 
 if __name__ == "__main__":
     unittest.main()

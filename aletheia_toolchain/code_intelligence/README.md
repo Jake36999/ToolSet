@@ -183,6 +183,32 @@ look alike.
 The status appears three ways: as the note's callout type, as `purpose_status` in
 front matter (so a vault query can filter on it), and as a `purpose/<status>` tag.
 
+### Not every document may state a purpose
+
+Documentation is not uniform, and treating it as though it were is how a plan
+becomes a fact. Documents are classified before they are quoted:
+
+| Class | What it is | May state a purpose |
+|---|---|---|
+| `live-project` | current working state | yes |
+| `unclassified` | no convention matched | yes (the default) |
+| `result-log` | one experiment — describes a *run*, not the file | no |
+| `rfc-design` | a plan; may never have been executed | no |
+| `static-log` | point-in-time snapshot | no |
+| `external-theory` | theory/provenance, not the live system | no |
+| `legacy` | superseded | excluded entirely |
+
+Non-headline classes still appear under **Described in**, labelled with their kind
+and its caveat, so a reader can weigh them.
+
+Classification is by path and filename convention, overridden per repository by
+[`doc_classes.json`](doc_classes.json). The overrides matter: measured against the
+hand-drawn quantule_mapper document map, conventions alone agree on **52% of 220
+documents, and 96 of the disagreements are unsafely permissive** — a document the
+map forbids from stating a purpose that the conventions would allow. Conventions
+are a floor for repositories with no map; an explicit map is what makes a corpus
+safe.
+
 ### Correcting a purpose
 
 When the stated purpose and the real role disagree — which is expected, since four

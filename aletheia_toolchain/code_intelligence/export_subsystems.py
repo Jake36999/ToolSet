@@ -117,7 +117,7 @@ def main() -> None:
             "SELECT source_file FROM nodes WHERE repo=? AND tier=1 AND is_dupe=0",
             (slug,))]
         names = build_name_map(r.display, all_files)
-        doc_index = DocIndex(r.root, all_files)
+        doc_index = DocIndex(r.root, all_files, repo=slug)
 
         written = []
         for gname, g in sorted(groups.items(), key=lambda kv: -kv[1]["slices"]):

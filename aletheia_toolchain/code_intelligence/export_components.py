@@ -31,6 +31,7 @@ from pathlib import Path
 
 from . import config
 from .describe import DocIndex, describe
+from .doc_classes import CLASS_NOTE
 
 TODAY = date.today().isoformat()
 MAX_LIST = 25
@@ -240,7 +241,7 @@ def build(repo_slug: str, out_dir: Path, con: sqlite3.Connection,
     # One pass over the repository's documentation, shared by every file. Doing
     # it per file was O(files x documents) - 235,400 document reads and ten
     # minutes on quantule_mapper alone.
-    doc_index = DocIndex(r.root, [f["source_file"] for f in files])
+    doc_index = DocIndex(r.root, [f["source_file"] for f in files], repo=repo_slug)
     described: dict[str, dict] = {}
     for f in files:
         described[f["source_file"]] = describe(r.root, f["source_file"], repo_slug,
@@ -457,10 +458,19 @@ def build(repo_slug: str, out_dir: Path, con: sqlite3.Connection,
         mentions = desc.get("mentions") or []
         if len(mentions) > 1:
             b.append("\n## Described in\n\n"
-                     f"Named in **{len(mentions)}** documents. What each says about "
-                     "it:\n\n| Document | What it says |\n|---|---|\n")
+                     f"Named in **{len(mentions)}** documents. The *kind* of "
+                     "document matters: a result log describes one run rather than "
+                     "the file, a design document describes an intention that may "
+                     "never have been executed, and a static log is a point-in-time "
+                     "snapshot. Only current-state documents were allowed to supply "
+                     "the purpose above.\n\n"
+                     "| Document | Kind | What it says |\n|---|---|---|\n")
             for m in mentions:
-                b.append(f"| `{m['doc']}` | {m['says'].replace('|', chr(92) + '|')} |\n")
+                cls = m.get("class", "unclassified")
+                note = CLASS_NOTE.get(cls, "")
+                kind = f"`{cls}`" + (f"<br><sub>{note}</sub>" if note else "")
+                b.append(f"| `{m['doc']}` | {kind} | "
+                         f"{m['says'].replace('|', chr(92) + '|')} |\n")
 
         b.append(f"\n## Source\n\n[Open {Path(sf).name}]({f['source_link']})\n\n")
         b.append("## Review\n\n"

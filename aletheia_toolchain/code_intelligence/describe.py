@@ -28,7 +28,7 @@ import ast
 import re
 from pathlib import Path
 
-from . import roles
+from . import doc_classes, roles
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist",
              "build", ".mypy_cache", ".pytest_cache", "site-packages",
@@ -64,8 +64,27 @@ def _flat(text: str) -> str:
     return flat.replace("[[", "\[\[").replace("]]", "\]\]")
 
 
+def _is_self_naming(text: str, path: Path) -> bool:
+    """Is this paragraph just the file restating its own name?
+
+    A common docstring convention opens with the module's path — `jax_scout/
+    physics.py` — before saying anything. Published as a purpose that reads as a
+    confident statement carrying no information, which is worse than the honest
+    "not stated". 18 quantule_mapper files and 4 toolset files did exactly this.
+    """
+    stripped = re.sub(r"[`'\"]", "", text).strip().rstrip(".")
+    name = path.name
+    return (stripped in {name, name.rsplit(".", 1)[0]}
+            or stripped.endswith("/" + name))
+
+
 def module_purpose(path: Path) -> str | None:
-    """The module docstring's first paragraph — the author's own summary."""
+    """The module docstring's first meaningful paragraph.
+
+    An opening paragraph that only names the file is skipped and the next one
+    taken. If the whole docstring is just the name, there is no stated purpose
+    and the caller is told so rather than handed the filename back.
+    """
     try:
         doc = ast.get_docstring(ast.parse(path.read_text(encoding="utf-8",
                                                          errors="ignore")))
@@ -73,8 +92,11 @@ def module_purpose(path: Path) -> str | None:
         return None
     if not doc:
         return None
-    first = doc.strip().split("\n\n")[0]
-    return _flat(first)[:MAX_PURPOSE] or None
+    for para in doc.strip().split("\n\n"):
+        flat = _flat(para)[:MAX_PURPOSE]
+        if flat and not _is_self_naming(flat, path):
+            return flat
+    return None
 
 
 def symbol_docs(path: Path, limit: int = 8) -> list[tuple[str, str]]:
@@ -200,8 +222,10 @@ class DocIndex:
     basename preference and the four-mention cap in document-name order.
     """
 
-    def __init__(self, root: Path, source_files, limit: int = 4):
+    def __init__(self, root: Path, source_files, limit: int = 4,
+                 repo: str | None = None):
         self.limit = limit
+        self.repo = repo
         self.mentions: dict[str, list[dict]] = {}
         by_name: dict[str, list[str]] = {}
         for sf in source_files:
@@ -217,6 +241,12 @@ class DocIndex:
             except OSError:
                 continue
             if is_generated_doc(text):
+                continue
+            # One classification per document, not per mention. A superseded
+            # document should not inform a current note at all.
+            rel = doc.relative_to(root).as_posix()
+            cls = doc_classes.classify(rel, text, repo)
+            if doc_classes.excluded(cls):
                 continue
 
             tokens = {t.replace("\\", "/") for t in _FILE_TOKEN.findall(text)}
@@ -243,20 +273,22 @@ class DocIndex:
                     continue
                 dedupe.add(said)
                 bucket.append({"doc": doc.name, "path": doc, "says": said,
-                               "kind": kind})
+                               "kind": kind, "class": cls,
+                               "may_headline": doc_classes.may_headline(cls)})
 
     def get(self, rel_path: str) -> list[dict]:
         return self.mentions.get(str(rel_path).replace("\\", "/"), [])
 
 
-def doc_mentions(root: Path, rel_path: str, limit: int = 4) -> list[dict]:
+def doc_mentions(root: Path, rel_path: str, limit: int = 4,
+                 repo: str | None = None) -> list[dict]:
     """Mentions of one file. Convenience wrapper; prefer `DocIndex` in bulk.
 
     Matches the full relative path first and the bare filename second, because
     `models.py` appears in a dozen repositories' prose while
     `orchestrator/models.py` names one file.
     """
-    return DocIndex(root, [rel_path], limit=limit).get(rel_path)
+    return DocIndex(root, [rel_path], limit=limit, repo=repo).get(rel_path)
 
 
 def is_about(mention: dict, rel_path: str) -> bool:
@@ -272,6 +304,11 @@ def is_about(mention: dict, rel_path: str) -> bool:
     Mentions failing this still appear under "Described in": they genuinely are
     references, and the reader can judge. They just do not get to be the headline.
     """
+    # A document class that describes an intention, a past snapshot or a research
+    # programme may be quoted under "Described in" but must never become the
+    # headline: doing so states a plan or a retired theory as what the file *is*.
+    if not mention.get("may_headline", True):
+        return False
     if mention.get("kind") == "table":
         return True
     text = mention.get("says") or ""
@@ -292,7 +329,8 @@ def describe(root: Path, rel_path: str, repo: str | None = None,
     """
     p = root / rel_path
     purpose = module_purpose(p) if p.suffix == ".py" else None
-    mentions = index.get(rel_path) if index else doc_mentions(root, rel_path)
+    mentions = index.get(rel_path) if index else doc_mentions(root, rel_path,
+                                                             repo=repo)
     # A `| file | purpose |` row is a purpose statement by construction; a sentence
     # that happens to name the file may only be describing a change to it. Order
     # accordingly, so the headline quote is the best available rather than the
