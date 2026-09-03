@@ -37,7 +37,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import config
+from . import config, levels
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS nodes (
@@ -63,7 +63,16 @@ CREATE TABLE IF NOT EXISTS nodes (
     json_path     TEXT,
     md_path       TEXT,
     source_link   TEXT,
-    parent_id     TEXT
+    parent_id     TEXT,
+    -- Semantic level, distinct from `tier`. Tier is where a node is stored;
+    -- level is what it is. They agree for files and diverge for symbols: a
+    -- method inside a class (4) sits one below a module-level function (3),
+    -- and tier cannot express that. Recorded so results can *say* what they
+    -- are - never to gate retrieval, which was measured and lost.
+    abstraction_level INTEGER,
+    qualname      TEXT,
+    subsystem     TEXT,
+    descent_cost  INTEGER
 );
 CREATE TABLE IF NOT EXISTS edges (
     repo TEXT NOT NULL, source_id TEXT NOT NULL, target_id TEXT NOT NULL,
@@ -102,6 +111,42 @@ CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(repo, source_file);
 CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(repo, source_id);
 CREATE INDEX IF NOT EXISTS idx_edges_tgt ON edges(repo, target_id);
 """
+
+
+def migrate(con: sqlite3.Connection) -> list[str]:
+    """Add columns the declared schema has and the live database does not.
+
+    `CREATE TABLE IF NOT EXISTS` does nothing to a table that already exists, so
+    adding a column to SCHEMA left every existing store one INSERT away from
+    `table nodes has no column named ...`. The alternative - deleting the database
+    on every schema change - throws away the trace observations, which are the one
+    layer here that cannot be recomputed from source.
+
+    Only additive changes are handled, and deliberately so: a rename or a type
+    change should be a decision someone makes, not something a builder infers.
+    Returns what it added, so a rebuild can say what it changed.
+    """
+    added: list[str] = []
+    for stmt in SCHEMA.split("CREATE TABLE IF NOT EXISTS ")[1:]:
+        table = stmt.split("(", 1)[0].strip()
+        try:
+            have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        except sqlite3.Error:
+            continue
+        if not have:
+            continue  # table did not exist; executescript has just created it
+        body = stmt.split("(", 1)[1].split(");", 1)[0]  # first close: index DDL follows
+        for line in body.splitlines():
+            line = line.split("--", 1)[0].strip().rstrip(",")
+            if not line or line.upper().startswith(("PRIMARY", "FOREIGN", "UNIQUE")):
+                continue
+            col, _, decl = line.partition(" ")
+            if col and col not in have and decl.strip():
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl.strip()}")
+                added.append(f"{table}.{col}")
+    if added:
+        con.commit()
+    return added
 
 
 def slug(text: str) -> str:
@@ -160,13 +205,54 @@ class TierStoreBuilder:
         self.db_path = out_dir / "store.sqlite"
         self.con = sqlite3.connect(self.db_path)
         self.con.executescript(SCHEMA)
+        migrate(self.con)
         self.timestamp_db = timestamp_db
 
     # ------------------------------------------------------------------ build
 
+    def clear(self, repo: str) -> int:
+        """Drop everything the last build wrote for this repository.
+
+        `INSERT OR REPLACE` updates a row whose id already exists and leaves
+        alone one whose id has gone. That is not a rebuild, it is a merge, and
+        every id that ever existed survived: a deleted file, a renamed function,
+        or - measured here - 7,132 rows stranded in one go when slice ids became
+        class-qualified. Phantom rows are worse than missing ones. They carry a
+        `json_path` that still resolves, so they embed, rank and return like any
+        other node while describing code that is no longer there.
+
+        Observations are re-derived by `run_runtime_trace` after every build, so
+        clearing them here loses nothing that the pipeline does not replace.
+        """
+        before = self.con.execute(
+            "SELECT COUNT(*) FROM nodes WHERE repo=?", (repo,)).fetchone()[0]
+        self.con.execute("DELETE FROM nodes WHERE repo=?", (repo,))
+        for table in ("edges", "execution_flow", "mutations", "uncertainties"):
+            self.con.execute(f"DELETE FROM {table} WHERE repo=?", (repo,))
+        self.con.commit()
+        return before
+
+    def prune_orphan_files(self, keep: set[str]) -> int:
+        """Delete node JSONs no longer referenced by any row.
+
+        The same defect on disk: a renamed slice leaves its old record behind,
+        and a reader following a stale path gets a plausible, obsolete answer.
+        """
+        removed = 0
+        wanted = {fs_name(nid) + ".json" for nid in keep}
+        for p in self.nodes_dir.glob("*.json"):
+            if p.name not in wanted:
+                try:
+                    p.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        return removed
+
     def build(self, repo: str, root: Path, bundle_path: Path, dates_slug: str | None = None) -> dict:
         bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
         dates = load_dates(self.timestamp_db, dates_slug or repo) if self.timestamp_db else {}
+        stale_rows = self.clear(repo)
 
         files = bundle.get("layer_2_intelligence", []) or []
         dep_graph = bundle.get("layer_2_5_slice_dependency_graph", {}) or {}
@@ -219,6 +305,10 @@ class TierStoreBuilder:
                     "slice_count": len(slices),
                     "last_touched": fdate, "date_source": fsrc,
                     "execution_flow_confidence": fconf,
+                    # Authored, not inferred: the module's own statement of what it
+                    # is, and its declared public interface.
+                    "module_docstring": entry.get("module_docstring") or "",
+                    "exports": entry.get("exports") or [],
                 },
                 "connections": {
                     "imports": imports.get(rel, []),
@@ -254,6 +344,17 @@ class TierStoreBuilder:
                     },
                     "metadata": {
                         "type": s.get("type"),
+                        # Authored meaning. `docstring` is the only field in this
+                        # record the author wrote rather than the slicer inferred,
+                        # and `parent_type` is what separates a member (level 4)
+                        # from a module-level symbol (level 3).
+                        "qualname": s.get("qualname") or s.get("name"),
+                        "parent_symbol": s.get("parent") or "",
+                        "parent_type": s.get("parent_type") or "",
+                        "docstring": s.get("docstring") or "",
+                        "decorators": s.get("decorators") or [],
+                        "bases": s.get("bases") or [],
+                        "raises": s.get("raises") or [],
                         "signature": s.get("signature"),
                         "component": s.get("component"),
                         "density": s.get("density"),
@@ -278,6 +379,7 @@ class TierStoreBuilder:
                         "mutations": s.get("mutations", [])[:40],
                     },
                 }
+                srecord["level"] = levels.label(srecord, repo)
                 (self.nodes_dir / f"{fs_name(sid)}.json").write_text(
                     json.dumps(srecord, indent=2, ensure_ascii=False), encoding="utf-8")
                 record["children"].append(sid)
@@ -294,9 +396,14 @@ class TierStoreBuilder:
                     "json_path": f"nodes/{fs_name(sid)}.json",
                     "md_path": f"notes/{fs_name(sid)}.md",
                     "source_link": srecord["source"]["link"], "parent_id": fid,
+                    "abstraction_level": srecord["level"]["abstraction_level"],
+                    "qualname": srecord["metadata"].get("qualname") or srecord["label"],
+                    "subsystem": srecord["level"]["subsystem"],
+                    "descent_cost": srecord["level"]["descent_cost"],
                 })
                 t2 += 1
 
+            record["level"] = levels.label(record, repo)
             (self.nodes_dir / f"{fs_name(fid)}.json").write_text(
                 json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8")
             node_rows.append({
@@ -311,6 +418,10 @@ class TierStoreBuilder:
                 "json_path": f"nodes/{fs_name(fid)}.json",
                 "md_path": f"notes/{fs_name(fid)}.md",
                 "source_link": record["source"]["link"], "parent_id": None,
+                "abstraction_level": record["level"]["abstraction_level"],
+                "qualname": record["label"],
+                "subsystem": record["level"]["subsystem"],
+                "descent_cost": record["level"]["descent_cost"],
             })
             t1 += 1
 
@@ -361,7 +472,8 @@ class TierStoreBuilder:
                      "end_line","is_entry_point","flow_confidence","flow_position",
                      "risk_score","risk_level","callers_count","callees_count",
                      "mutations_count","syntax_valid","best_date","date_source",
-                     "json_path","md_path","source_link","parent_id"]
+                     "json_path","md_path","source_link","parent_id",
+                     "abstraction_level","qualname","subsystem","descent_cost"]
         cur.executemany(
             f"INSERT OR REPLACE INTO nodes ({','.join(NODE_COLS)}) "
             f"VALUES ({','.join(':'+c for c in NODE_COLS)})", node_rows)
@@ -394,7 +506,14 @@ class TierStoreBuilder:
 
         return {"repo": repo, "tier1": t1, "tier2": t2, "edges": len(edge_rows),
                 "flow_steps": len(flow_rows), "mutations": len(mut_rows),
-                "uncertainties": len(unc_rows)}
+                "uncertainties": len(unc_rows),
+                # Rows this repo had before the rebuild, and how many of them no
+                # longer exist under any id. The second number is the one that
+                # matters: it counts nodes that were being returned by queries
+                # while describing code that had moved or gone. Reported rather
+                # than silent, because a large value means saved node ids are void.
+                "rows_before": stale_rows,
+                "rows_dropped": max(0, stale_rows - (t1 + t2))}
 
     def close(self) -> None:
         self.con.close()
@@ -423,7 +542,17 @@ def main(out_dir: Path | None = None) -> None:
                           dates_slug=repo_slug)
         results.append(r)
         print(f"{repo_slug}: tier1={r['tier1']} tier2={r['tier2']} edges={r['edges']} "
-              f"flow={r['flow_steps']} mut={r['mutations']}", flush=True)
+              f"flow={r['flow_steps']} mut={r['mutations']}"
+              + (f"  (dropped {r['rows_dropped']:,} nodes that no longer exist)"
+                 if r.get("rows_dropped") else ""), flush=True)
+
+    # Only once every repository has been rebuilt. Pruning per repo would delete
+    # the records of any repository whose bundle was missing this run.
+    kept = {row[0] for row in builder.con.execute("SELECT node_id FROM nodes")}
+    pruned = builder.prune_orphan_files(kept)
+    if pruned:
+        print(f"\npruned {pruned:,} node JSONs no longer referenced by any row",
+              flush=True)
     builder.close()
 
     print()

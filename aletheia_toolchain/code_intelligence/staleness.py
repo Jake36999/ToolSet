@@ -29,8 +29,16 @@ from pathlib import Path
 
 from . import config
 
+# Columns this module reads or writes. `observed`, `observed_fraction` and
+# `evidence` are created by `run_runtime_trace`, which has not necessarily run -
+# a store whose repositories are all legacy or untraceable never gets them, and
+# every statement here would fail on `no such column`. Declared rather than
+# assumed, using the same declarations the tracer uses.
 COLUMNS = (
     ("observation_stale", "INTEGER DEFAULT 0"),
+    ("observed", "INTEGER DEFAULT 0"),
+    ("observed_fraction", "REAL"),
+    ("evidence", "TEXT"),
 )
 REPO_COLUMNS = (
     ("traced_at", "TEXT"),
@@ -85,13 +93,18 @@ def backfill_dates(con: sqlite3.Connection) -> int:
 
 
 def sync_to_chroma(con: sqlite3.Connection) -> int:
-    """Mirror the freshness flag into vector metadata.
+    """Mirror the observation facts into vector metadata.
 
     A filter that lives in only one layer is a filter that silently disagrees
     with itself: Chroma treats a missing key as non-matching, so `--fresh`
     returned *nothing at all* until this existed, rather than returning
     everything or erroring. Written for every node in every collection,
     including the zeros, for exactly that reason.
+
+    `observed_fraction` travels with it because the tracer computes it after the
+    vectors are written. File nodes were embedded carrying 0.0 - the same false
+    zero that made `OBSERVED (0% of lines)` - and SQLite is canonical, so a copy
+    that disagrees with it is a defect waiting to be read.
     """
     if not config.CHROMA_DIR.exists():
         return 0
@@ -105,8 +118,11 @@ def sync_to_chroma(con: sqlite3.Connection) -> int:
     synced = 0
     for coll in client.list_collections():
         slug = coll.name[len("tier_"):]
-        flags = {r["node_id"]: int(r["observation_stale"] or 0) for r in con.execute(
-            "SELECT node_id, observation_stale FROM nodes WHERE repo=?", (slug,))}
+        flags = {r["node_id"]: (int(r["observation_stale"] or 0),
+                                r["observed_fraction"])
+                 for r in con.execute(
+            "SELECT node_id, observation_stale, observed_fraction "
+            "FROM nodes WHERE repo=?", (slug,))}
         if not flags:
             continue
         got = coll.get(include=["metadatas"])
@@ -114,8 +130,13 @@ def sync_to_chroma(con: sqlite3.Connection) -> int:
         for nid, m in zip(got["ids"], got["metadatas"]):
             if nid not in flags:
                 continue
+            stale, frac = flags[nid]
             merged = dict(m or {})
-            merged["observation_stale"] = flags[nid]
+            merged["observation_stale"] = stale
+            # Chroma rejects None, so an unmeasured node carries -1.0 rather
+            # than 0.0. Zero is a real coverage result and must stay distinct
+            # from "no measurement was taken".
+            merged["observed_fraction"] = -1.0 if frac is None else float(frac)
             ids.append(nid)
             metas.append(merged)
         for i in range(0, len(ids), 2000):

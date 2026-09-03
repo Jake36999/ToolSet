@@ -26,6 +26,24 @@ Two further things `observed` does **not** claim: coverage proves execution but 
 *order*, and a slice that never ran is not thereby dead — it only means this suite
 did not reach it. *Untested* and *unused* call for opposite responses.
 
+### `observed_fraction` has a different denominator at each tier
+
+| Tier | Numerator | Denominator | Reads as |
+|---|---|---|---|
+| file | statements coverage.py recorded as covered | that file's `num_statements` | `OBSERVED (43% of its statements)` |
+| symbol | executed lines inside the slice's range | every line in that range, blanks and comments included | `OBSERVED (67% of its lines)` |
+
+They are **not comparable**, so the display names the unit rather than implying it.
+Unifying them was considered and rejected: recomputing the symbol fraction on
+statements moves 320 of `toolset`'s 431 observed slices by a mean of 25 points, and
+silently restating a published measurement is exactly the failure this store exists
+to prevent.
+
+A third state exists and matters. `observed = 1` with `observed_fraction = NULL`
+means *a part of this ran, and how much was not recorded* — which is not the same
+claim as zero. Rendering that absence as `0%` asserted that a file both ran and did
+not, for all 311 observed files in the store, until it was fixed.
+
 ## Layout
 
 ```
@@ -39,6 +57,33 @@ more than one repository, so a single collection with a `repo` field would leak 
 moment a caller forgot it. Separate collections make a project-scoped query
 incapable of returning another project's code; cross-repository search must name
 the repositories it spans.
+
+## Abstraction level
+
+Every node states what it is and what opening it would cost:
+
+```
+0 repo    1 subsystem    2 file    3 symbol    4 member (inside a class)
+```
+
+`abstraction_level`, `subsystem`, `qualname` and `descent_cost` (symbols in a file,
+lines in a symbol) live on the SQLite row and in the Chroma metadata, and every
+query result prints them:
+
+```
+1. [mark_xlviii] load_api_keys   (sim 0.788)
+   SYMBOL, 8 lines  |  memory
+   memory/config_manager.py:37-44
+```
+
+**Level is a label, never a default filter.** Making retrieval descend the levels -
+files first, then symbols within them - was measured against flat search on 40
+queries and lost: 30.0% recall@10 against 67.5% for symbols and 75.0% for files,
+nothing found by the ladder that flat search missed, p < 0.0001 on both. Enriching
+the file vectors lifted the ladder's first stage from 30% to 42% and flat still won
+at p <= 0.013, so the result is structural rather than fixable: a cascade cannot
+exceed its first stage's recall. `--level file` exists as an opt-in for a caller who
+already knows they want modules, which is the one case a gate does not cost recall.
 
 ## Usage
 
@@ -98,6 +143,19 @@ slice in its top 10 of 3,690 candidates, keyword search only the right file in i
 top 10 of 185 — and it still loses. Roughly a third of queries were found by
 neither, which is the honest ceiling.
 
+**The complementary population.** That run excludes documented symbols, which made
+it structurally unable to measure what indexing docstrings is worth: its targets had
+none. `--documented` selects the other half and **strips the docstring from the body
+before the query writer sees it**, so a sentence is never asked to retrieve its own
+paraphrase:
+
+```bash
+python -m code_intelligence.benchmark_retrieval -n 40 --repo mark_xlviii --documented
+```
+
+37 queries: recall@10 **89.2%** semantic against 45.9% keyword, found by semantic
+only 17 and by keyword only 1, McNemar p = 0.000145.
+
 ## Adding a repository
 
 Edit [`repos.json`](repos.json) — a data edit, not a code edit. Required is `root`;
@@ -131,6 +189,10 @@ the rest have defaults.
   `is_dupe = 0` before any cross-repository count.** A further 898 worktree nodes
   match no root-level original: that is branch-only code, not duplication, and it
   stays visible.
+- Node ids are **not stable across a rebuild** when code is renamed. Qualifying
+  slice ids with their owning class moved every method's id in one build. A saved
+  node id should be re-resolved by its body hash - see `benchmark_retrieval.remap_ids`
+  - rather than assumed. Each build reports how many nodes it dropped.
 - Git dates are never used. These repositories were committed in bulk, so commit
   dates record import time. `best_date` prefers dates written inside documents and
   falls back to filesystem mtime.

@@ -29,7 +29,7 @@ import sqlite3
 from datetime import date
 from pathlib import Path
 
-from . import config
+from . import config, levels
 from .describe import DocIndex, describe
 from .doc_classes import CLASS_NOTE
 
@@ -303,6 +303,19 @@ def build(repo_slug: str, out_dir: Path, con: sqlite3.Connection,
                 + (["test-suite"] if f["is_test"] else []),
                 [index_name], [index_name], extra),
              f"# {title}\n\n"]
+
+        # ---- where this sits, and what opening it costs -------------------
+        # One line, before anything else, because it is what a reader needs to
+        # decide whether to keep reading. The vault is a memory store, and the
+        # cost being reduced is the cost of finding out where something is - so
+        # a note that cannot say what it is or how big it is has not paid for
+        # itself. The level is stated, never used to hide anything.
+        # No line count: a tier-1 row has no start_line or end_line, so a
+        # `lines` clause here would be a branch that never fires.
+        n_sym = f["descent_cost"] or 0
+        b.append(f"*{f['subsystem'] or '(root)'} · "
+                 f"{levels.name(f['abstraction_level'] or levels.FILE)} · "
+                 f"{n_sym} symbol{'' if n_sym == 1 else 's'}*\n\n")
 
         # ---- what it is for, before what it is made of --------------------
         # A note that opens with symbol counts leaves the reader no better off

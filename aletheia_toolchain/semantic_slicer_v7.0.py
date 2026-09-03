@@ -40,7 +40,7 @@ import re
 import sys
 import csv
 import subprocess
-from typing import Any, Callable, Dict, List, Literal, Optional, Set, TypedDict
+from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, TypedDict
 
 # Phase 5 config helpers — optional import so v7 still degrades gracefully if
 # run outside the aletheia_toolchain package tree.
@@ -68,8 +68,11 @@ MAX_WORKERS_LIMIT = 32
 # Bump whenever analysis logic changes. The cache keys on file *content*, so
 # a logic change with an unchanged key silently replays the old analysis -
 # a fixed slicer produced byte-identical stale bundles until this was raised.
-AST_CACHE_VERSION = "agnostic-stage4-v7.3-classify-dynamism"
-BUNDLE_SCHEMA_VERSION = "agnostic_bundle_v7.3_phase6"
+AST_CACHE_VERSION = "agnostic-stage4-v7.4-docstrings-qualnames"
+BUNDLE_SCHEMA_VERSION = "agnostic_bundle_v7.4_phase7"
+# Docstrings are the only authored prose in a slice record. Capped so one
+# essay-length module docstring cannot dominate a bundle or an embedding.
+MAX_DOCSTRING_CHARS = 1200
 
 
 def canonical_content_hash(files: List[Dict[str, Any]]) -> str:
@@ -404,6 +407,18 @@ class ASTSliceExtractor(ast.NodeVisitor):
         self.slices: List[Dict[str, Any]] = []
         self.call_graph: List[str] = []
         self.uncertainties: List[Dict[str, str]] = []
+        # Enclosing definitions, outermost first, as (name, type). Maintained
+        # around `generic_visit` so a method knows the class that owns it.
+        self._scope: List[Tuple[str, str]] = []
+
+    def _qualified(self, node_name: str) -> str:
+        """`Handler.fetch`, not a bare `fetch`.
+
+        A third of symbol names in this corpus recur across repositories and many
+        recur inside one file - `__init__`, `run`, `reset`. The bare name cannot
+        say which one is meant, and the identity below is built on it.
+        """
+        return ".".join([n for n, _ in self._scope] + [node_name])
 
     def _canonical_slice_id(self, node_name: str, node: ast.AST) -> str:
         """Stable Slice Identity: Uses structural hashing of the AST body to bypass formatting changes."""
@@ -413,7 +428,11 @@ class ASTSliceExtractor(ast.NodeVisitor):
             body_hash = hashlib.sha1(clean_dump.encode("utf-8")).hexdigest()[:10]
         except Exception:
             body_hash = "unknown"
-        return f"{self.filename}::{node_name}@{body_hash}"
+        # Qualified, because the pair (bare name, body hash) is not unique: two
+        # identically-bodied methods in different classes of one file produced one
+        # id and the second silently replaced the first. Measured across the seven
+        # repositories, 467 symbols (1.8%) were being lost that way.
+        return f"{self.filename}::{self._qualified(node_name)}@{body_hash}"
 
     def _expr_to_text(self, node: Optional[ast.AST]) -> str:
         if node is None: return "unknown"
@@ -429,10 +448,67 @@ class ASTSliceExtractor(ast.NodeVisitor):
         if node.args.kwarg: args.append(f"**{node.args.kwarg.arg}")
         return args
 
+    def _arg_types(self, node: ast.AST) -> Dict[str, str]:
+        """Declared parameter types, for the arguments that declare one."""
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)): return {}
+        out: Dict[str, str] = {}
+        for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+            if arg.annotation is not None:
+                out[arg.arg] = self._expr_to_text(arg.annotation)
+        return out
+
     def _infer_return_type(self, node: ast.AST) -> str:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns is not None:
             return self._expr_to_text(node.returns)
         return "unknown"
+
+    def _decorators(self, node: ast.AST) -> List[str]:
+        """Decorator targets as dotted names.
+
+        A decorator states a role that nothing else in the body does: `@app.route`
+        is an HTTP entry point, `@pytest.fixture` is test scaffolding, `@property`
+        is an attribute wearing a function's shape. Arguments are dropped - the
+        target is the claim, the argument is configuration.
+        """
+        out: List[str] = []
+        for d in getattr(node, "decorator_list", []) or []:
+            target = d.func if isinstance(d, ast.Call) else d
+            name = dotted_call_target(target)
+            if name: out.append(name)
+        return out
+
+    def _base_classes(self, node: ast.AST) -> List[str]:
+        """Declared bases. `class Handler(BaseHandler)` says what it is."""
+        if not isinstance(node, ast.ClassDef): return []
+        out: List[str] = []
+        for b in node.bases:
+            name = dotted_call_target(b) or self._expr_to_text(b)
+            if name and name != "unknown": out.append(name)
+        return out
+
+    def _raises(self, node: ast.AST) -> List[str]:
+        """Exception types raised directly by this definition.
+
+        Nested definitions are skipped: a `raise` inside an inner function belongs
+        to that function, and attributing it here would make the outer one look
+        more dangerous than it is. Bare `raise` re-raises whatever is in flight and
+        introduces no new type, so it is recorded as such rather than guessed at.
+        """
+        found: Set[str] = set()
+        stack = list(getattr(node, "body", []) or [])
+        while stack:
+            child = stack.pop()
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue  # belongs to the nested definition, not to this one
+            if isinstance(child, ast.Raise):
+                if child.exc is None:
+                    found.add("<re-raise>")
+                else:
+                    exc = child.exc.func if isinstance(child.exc, ast.Call) else child.exc
+                    name = dotted_call_target(exc)
+                    if name: found.add(name.rsplit(".", 1)[-1])
+            stack.extend(ast.iter_child_nodes(child))
+        return sorted(found)
 
     def _extract_mutations(self, node: ast.AST) -> List[str]:
         mutations: Set[str] = set()
@@ -581,16 +657,33 @@ class ASTSliceExtractor(ast.NodeVisitor):
             density_score_raw = loc + len(calls) * 2 + len(mutations) * 3 + cyclomatic_proxy
             density_level = "HIGH" if density_score_raw > 100 else "MEDIUM" if density_score_raw > 40 else "LOW"
 
+            # The author's own statement of intent. Everything else in this record
+            # is inferred from structure; this is the one field that is asserted,
+            # and a third of symbols here carry one. It was being discarded.
+            try:
+                doc = ast.get_docstring(node, clean=True) or ""
+            except Exception:
+                doc = ""
+            parent, parent_type = self._scope[-1] if self._scope else ("", "")
+
             self.slices.append({
                 "slice_id": self._canonical_slice_id(str(node_name), node),
                 "type": slice_type,
                 "name": node_name,
+                "qualname": self._qualified(str(node_name)),
+                "parent": parent,
+                "parent_type": parent_type,
+                "docstring": doc[:MAX_DOCSTRING_CHARS],
+                "decorators": self._decorators(node),
+                "bases": self._base_classes(node),
+                "raises": self._raises(node),
                 "start_line": getattr(node, "lineno", 0),
                 "end_line": getattr(node, "end_lineno", getattr(node, "lineno", 0)),
                 "code": self._extract_code(node),
                 "calls": calls,
                 "signature": {
                     "args": self._extract_args(node),
+                    "arg_types": self._arg_types(node),
                     "returns": self._infer_return_type(node),
                     "calls": calls,
                     "side_effects": self._extract_side_effects(node, mutations, calls),
@@ -607,7 +700,14 @@ class ASTSliceExtractor(ast.NodeVisitor):
         except Exception as e:
             logger.debug(f"Error processing {slice_type} slice: {e}")
         finally:
-            self.generic_visit(node)
+            # Descend with this definition on the stack, so nested slices know
+            # their owner. Popped in a `finally` of its own: a child that raises
+            # must not leave the stack corrupted for its siblings.
+            self._scope.append((str(getattr(node, "name", "")), slice_type))
+            try:
+                self.generic_visit(node)
+            finally:
+                self._scope.pop()
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None: self._process_slice(node, "async_function")
     def visit_ClassDef(self, node: ast.ClassDef) -> None: self._process_slice(node, "class")
@@ -643,9 +743,26 @@ class PolyglotAnalyzer:
             iv = ImportVisitor()
             iv.visit(tree)
             
+            try:
+                module_doc = (ast.get_docstring(tree, clean=True) or "")[:MAX_DOCSTRING_CHARS]
+            except Exception:
+                module_doc = ""
+            # Names a module offers deliberately. An explicit `__all__` is the
+            # author saying which symbols are the interface and which are internal
+            # - a distinction nothing else in the AST records.
+            exports = sorted({
+                el.value for stmt in tree.body
+                if isinstance(stmt, ast.Assign)
+                and any(getattr(t, "id", None) == "__all__" for t in stmt.targets)
+                and isinstance(stmt.value, (ast.List, ast.Tuple))
+                for el in stmt.value.elts
+                if isinstance(el, ast.Constant) and isinstance(el.value, str)})
+
             return {
                 "summary": {
                     "slices": extractor.slices,
+                    "module_docstring": module_doc,
+                    "exports": exports,
                     "call_graph": sorted(set(extractor.call_graph)),
                     "import_graph": sorted(set(iv.imports)),
                     "is_entry_point": self._has_main_entrypoint(tree),
@@ -1268,6 +1385,10 @@ class WorkspacePackager:
                     "call_graph": sorted(set(summary.get("call_graph", []))),
                     "import_graph": summary.get("import_graph", []),
                     "is_entry_point": summary.get("is_entry_point", False),
+                    # Listed explicitly: `metadata` below is dropped for any file
+                    # that has slices, which is every file these two describe.
+                    "module_docstring": summary.get("module_docstring", ""),
+                    "exports": summary.get("exports", []),
                     "slices": sanitized_slices,
                     "syntax_valid": summary.get("syntax_valid", True),
                     "metadata": summary if summary and not summary.get("slices") else None

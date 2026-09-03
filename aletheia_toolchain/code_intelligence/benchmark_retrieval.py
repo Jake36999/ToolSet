@@ -84,6 +84,48 @@ def embed_one(text: str) -> list[float] | None:
         return None
 
 
+def remap_ids(con, repo: str, queries: list[dict]) -> tuple[list[dict], int]:
+    """Re-point saved queries at the node ids the current store uses.
+
+    A saved benchmark is only worth having if it survives a rebuild, and node ids
+    are not stable across one: qualifying slice ids with the owning class changed
+    every method's id. Without this, re-running a saved benchmark scores every
+    method as a miss and reports a collapse in recall that is really a rename.
+
+    The body hash inside an id *is* stable - it is a hash of the AST - so the old
+    id's trailing hash identifies the same code under its new name. Falling back
+    to (file, label) covers ids that predate the hash suffix.
+
+    Returns the remapped queries and the number that could not be found at all,
+    which is a real result: a query whose target no longer exists should be
+    dropped from the comparison rather than silently scored zero.
+    """
+    rows = con.execute(
+        "SELECT node_id, source_file, label FROM nodes WHERE repo=? AND tier=2",
+        (repo,)).fetchall()
+    by_hash: dict[str, str] = {}
+    by_place: dict[tuple[str, str], list[str]] = {}
+    for nid, src, label in rows:
+        tail = str(nid).rsplit("_", 1)[-1]
+        if len(tail) == 10 and all(c in "0123456789abcdef" for c in tail):
+            by_hash.setdefault(tail, nid)
+        by_place.setdefault((str(src), str(label)), []).append(nid)
+
+    out, lost = [], 0
+    for q in queries:
+        old = str(q.get("node_id") or "")
+        tail = old.rsplit("_", 1)[-1]
+        found = by_hash.get(tail)
+        if not found:
+            cands = by_place.get((str(q.get("file")), str(q.get("label")))) or []
+            found = cands[0] if len(cands) == 1 else None
+        if not found:
+            lost += 1
+            continue
+        out.append({**q, "node_id": found})
+    return out, lost
+
+
 def read_body(root: Path, rel: str, start: int, end: int) -> str | None:
     p = root / rel
     try:
@@ -96,6 +138,34 @@ def read_body(root: Path, rel: str, start: int, end: int) -> str | None:
 
 def has_docstring(body: str) -> bool:
     return bool(re.search(r'^\s*(?:"""|\'\'\')', body, re.M))
+
+
+def strip_docstring(body: str) -> str:
+    """Remove the docstring, leaving the code.
+
+    Needed only for `--documented`, and it is what keeps that mode honest. The
+    index now contains symbol docstrings; if the model writing the query could
+    also see the docstring it would paraphrase it, and the benchmark would be
+    measuring whether a sentence retrieves its own paraphrase. Showing the model
+    the body alone keeps the query independent of the indexed text, which is the
+    same protocol the identifier ban already enforces.
+    """
+    lines, out, fence, seen = body.splitlines(), [], None, False
+    for line in lines:
+        if fence is None and not seen:
+            m = re.match(r'^\s*(?:[rbuRBU]{0,2})("""|\'\'\')', line)
+            if m:
+                fence, seen = m.group(1), True
+                rest = line[m.end():]
+                if fence in rest:          # opened and closed on one line
+                    fence = None
+                continue
+        if fence is not None:
+            if fence in line:
+                fence = None
+            continue
+        out.append(line)
+    return "\n".join(out)
 
 
 CODE_EXTS = {".py", ".js", ".ts", ".tsx", ".jsx", ".rs", ".go", ".java", ".rb",
@@ -162,6 +232,11 @@ def main() -> None:
     ap.add_argument("--repo", default="mark_xlviii")
     ap.add_argument("--model", default="qwen/qwen3-8b")
     ap.add_argument("--seed", type=int, default=11)
+    ap.add_argument("--documented", action="store_true",
+                    help="select symbols that HAVE a docstring, and hide that "
+                         "docstring from the query writer. The complementary "
+                         "population to the default, and the only one that can "
+                         "measure what indexing docstrings is worth")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
@@ -197,7 +272,19 @@ def main() -> None:
         if not body:
             skipped["no_body"] += 1
             continue
-        if has_docstring(body):
+        documented = has_docstring(body)
+        if args.documented:
+            # The complementary population. The default benchmark excludes
+            # documented symbols, which made it structurally unable to measure
+            # what indexing docstrings is worth - the targets had none.
+            if not documented:
+                skipped["docstring"] += 1
+                continue
+            body = strip_docstring(body)
+            if len(body.strip().splitlines()) < 3:
+                skipped["no_body"] += 1
+                continue
+        elif documented:
             skipped["docstring"] += 1
             continue
 
