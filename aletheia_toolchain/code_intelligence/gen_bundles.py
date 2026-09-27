@@ -16,22 +16,20 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import config
+from . import config, discover
 
 TOOLCHAIN = config.TOOLCHAIN
 SLICER = TOOLCHAIN / "semantic_slicer_v7.0.py"
 OUT = config.BUNDLES
 MANIFESTS = OUT / "manifests"
 
-REPOS = {
-    "network_management": r"F:\network_management",
-    "quantule_mapper": r"F:\quantule_mapper",
-    "knowledge_compiler_engine": r"F:\knowledge_compiler_engine (DAG Engine)",
-    "mark_xlviii": r"F:\Mark-XLVIII-main\Mark-XLVIII-main",
-    "remember_me": r"D:\remember_me",
-    "toolset": r"D:\Aletheia_project\DEV_TOOLS\ToolSet",
-    "agent_backend": r"C:\Users\jakem\Documents\Agent backend",
-}
+# The registry is `repos.json`, read through `config`. This module used to keep
+# its own copy, which was the kind of duplication that agrees right up until it
+# does not: adding a repository to `repos.json` alone produced no bundle, and the
+# pipeline reported "no_manifest" and exited 0. One source, one failure mode.
+def _repos() -> dict[str, str]:
+    return {slug: str(r.root) for slug, r in config.load_repos().items()}
+
 
 REQUIRED_LAYERS = (
     "layer_2_intelligence", "layer_2_5_slice_dependency_graph",
@@ -43,13 +41,41 @@ REQUIRED_LAYERS = (
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     results = {}
-    for slug, root in REPOS.items():
+    for slug, root in _repos().items():
         manifest = MANIFESTS / f"{slug}.txt"
         target = OUT / f"{slug}.json"
-        if not manifest.exists():
-            results[slug] = {"status": "no_manifest"}
-            print(f"{slug}: no manifest", flush=True)
+
+        # Derive the file list from the tree, every run. It used to be read from
+        # a manifest nothing wrote: all seven were 43 days old by 2026-09-25, and
+        # the `code_intelligence` package - 23 first-party modules - had never
+        # been in one, so it was absent from the store it powers while three
+        # superseded slicers stayed fully indexed. A list a person maintains is a
+        # list that goes stale, silently, while every rebuild exits 0.
+        root_path = Path(root)
+        if not root_path.exists():
+            results[slug] = {"status": "root_missing"}
+            print(f"{slug}: root not reachable at {root}", flush=True)
             continue
+        try:
+            cfg = config.repo(slug)
+            declared = cfg.exclude
+        except Exception:  # noqa: BLE001
+            declared = ()
+        try:
+            found = discover.write_manifest(root_path, manifest, declared)
+        except RuntimeError as exc:
+            # Loud, not skipped: an empty manifest reads downstream as "this
+            # repository has no code", which is the failure mode this replaced.
+            results[slug] = {"status": "discovery_empty", "detail": str(exc)}
+            print(f"{slug}: {exc}", flush=True)
+            continue
+        print(f"{slug}: discovered {len(found.included)} files "
+              f"({found.summary.split(';',1)[-1].strip() or 'nothing excluded'})", flush=True)
+        for name, n in discover.suggestions(found):
+            if n >= 50:
+                print(f"   note: {name}/ holds {n} files and looks like a nested "
+                      f"checkout - declare it in repos.json `exclude` if it is "
+                      f"not yours", flush=True)
 
         print(f"=== {slug} ===", flush=True)
         proc = subprocess.run(

@@ -47,6 +47,10 @@ WATCHER = config.WATCHER
 # from a package subdirectory, `pytest_serial` for suites whose own config defeats
 # coverage. Encoding them as data is what stops this file from drifting back into
 # a hand-maintained list of special cases.
+class ConfigTargetError(RuntimeError):
+    """A registry entry that cannot be traced, named before any suite is run."""
+
+
 def targets(include_legacy: bool = False) -> list[tuple[str, str, str, str]]:
     """Which repositories to trace, from the registry rather than a hardcoded list.
 
@@ -57,6 +61,21 @@ def targets(include_legacy: bool = False) -> list[tuple[str, str, str, str]]:
     """
     out = []
     for slug, r in config.traceable_repos(include_legacy=include_legacy).items():
+        # Checked here rather than discovered by subprocess. A bad `test_root`
+        # previously surfaced as `NotADirectoryError: [WinError 267]` from deep
+        # inside a pytest invocation, naming neither the repository nor the path,
+        # and it halted the whole pipeline eight minutes in.
+        if not r.test_root.is_dir():
+            raise ConfigTargetError(
+                f"{slug}: test_root {r.test_root} is not a directory. A relative "
+                f"value in repos.json resolves against the repository root "
+                f"({r.root}); an absolute one is used as given.")
+        if not r.test_path.is_dir():
+            raise ConfigTargetError(
+                f"{slug}: no test directory at {r.test_path} "
+                f"(test_root={r.test_root}, test_dir={r.test_dir!r}). Fix the "
+                f"entry in repos.json, or set \"traceable\": false if this "
+                f"repository has no suite that can run here.")
         out.append((slug, str(r.test_root), r.test_dir, str(r.root)))
     return out
 

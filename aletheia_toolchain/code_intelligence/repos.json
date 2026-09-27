@@ -6,7 +6,10 @@
       "vault_folder": "Network Management",
       "display": "Network Management",
       "traceable": false,
-      "trace_note": "stack spans two machines over LAN with DMZ databridges - local coverage would be structurally incomplete, not merely partial"
+      "trace_note": "stack spans two machines over LAN with DMZ databridges - local coverage would be structurally incomplete, not merely partial",
+      "exclude": [
+        "Wi-Fi Sensing & CSI Data Extraction/linux-80211n-csitool-master"
+      ]
     },
     "quantule_mapper": {
       "root": "F:\\quantule_mapper",
@@ -56,6 +59,15 @@
       "legacy": true,
       "test_dir": "tests",
       "trace_note": "tests import `orchestrator`, which resolves only from backend/python-daemon - hence test_root differing from root"
+    },
+    "resource_library": {
+      "root": "D:\\Resource-Library",
+      "vault_folder": "Resource Library",
+      "display": "Resource Library",
+      "traceable": true,
+      "test_root": ".utility",
+      "test_dir": "librarian/tests",
+      "trace_note": "the librarian tool and scouting pipeline; the vault itself is Markdown"
     }
   }
 }

@@ -189,6 +189,20 @@ def main() -> None:
         except Exception:
             pass
 
+        # Vectors whose node no longer exists. `build_tier_store` clears a repo's
+        # rows before rebuilding and prunes its orphaned JSON, but nothing did the
+        # same here: a renamed or deleted symbol left its vector behind, still
+        # searchable, pointing at a SQLite row that no longer resolves. Same
+        # defect as the 7,132 phantom rows, one layer further out.
+        live = {r["node_id"] for r in rows}
+        orphans = sorted(existing - live)
+        if orphans:
+            for i in range(0, len(orphans), 2000):
+                coll.delete(ids=orphans[i:i + 2000])
+            print(f"    pruned {len(orphans):,} vectors whose node no longer exists",
+                  flush=True)
+            existing -= set(orphans)
+
         todo = [r for r in rows if r["node_id"] not in existing]
         print(f"=== {repo}: {len(rows)} nodes, {len(todo)} to embed ===", flush=True)
         if not todo:
