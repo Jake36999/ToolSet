@@ -172,18 +172,25 @@ class PackageRepoDriver:
             cmd = [
                 sys.executable,
                 str(self.toolchain_root / "semantic_slicer_v7.0.py"),
-                str(self.repo_path),
+            ]
+
+            if self.manifest_file and self.manifest_file.exists():
+                cmd.extend([
+                    "--manifest", str(self.manifest_file),
+                    "--base-dir", str(self.repo_path),
+                ])
+            else:
+                cmd.append(str(self.repo_path))
+
+            cmd.extend([
                 "--format", "json",
                 "-o", str(output_file),
                 "--deterministic",
                 "--workers", str(DEFAULT_WORKERS),
-            ]
+            ])
 
             if self.config_file and self.config_file.exists():
                 cmd.extend(["--config", str(self.config_file)])
-
-            if self.manifest_file and self.manifest_file.exists():
-                cmd.extend(["--manifest", str(self.manifest_file)])
 
             if self.verbose:
                 cmd.append("--verbose")
@@ -196,6 +203,11 @@ class PackageRepoDriver:
             if result.returncode != 0:
                 stderr_str = result.stderr.decode("utf-8", errors="replace")
                 print(f"Warning: Semantic slicer failed: {stderr_str}")
+                self.results["stages"]["semantic_slicer"] = {
+                    "status": "failed",
+                    "returncode": result.returncode,
+                    "error": stderr_str[-1000:],
+                }
                 # Don't fail on semantic slicer errors; workspace bundle is primary
                 return True
 
@@ -209,9 +221,11 @@ class PackageRepoDriver:
 
         except subprocess.TimeoutExpired:
             print("Warning: Semantic slicer timeout (continuing with workspace bundle)")
+            self.results["stages"]["semantic_slicer"] = {"status": "timeout"}
             return True
         except Exception as e:
             print(f"Warning: Error running semantic slicer: {e}")
+            self.results["stages"]["semantic_slicer"] = {"status": "error", "error": str(e)}
             return True
 
         return True
@@ -228,33 +242,38 @@ class PackageRepoDriver:
                     print("  (No manifest provided, skipping validation)")
                 return True
 
+            report_file = self.output_dir / "manifest_report.json"
             cmd = [
                 sys.executable,
                 str(self.toolchain_root / "manifest_doctor.py"),
-                str(self.manifest_file),
-                "--format", "json",
+                "--manifest", str(self.manifest_file),
+                "--out", str(report_file),
             ]
 
             if self.verbose:
                 print(f"  Running: {' '.join(cmd)}")
 
-            result = subprocess.run(cmd, capture_output=True, timeout=60)
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "utf-8"
+            result = subprocess.run(cmd, capture_output=True, timeout=60, env=env)
 
-            if result.returncode != 0:
+            if not report_file.exists():
                 stderr_str = result.stderr.decode("utf-8", errors="replace")
                 print(f"Warning: Manifest validation failed: {stderr_str}")
+                self.results["stages"]["manifest_validation"] = {
+                    "status": "failed",
+                    "returncode": result.returncode,
+                    "error": stderr_str[-1000:],
+                }
                 # Non-fatal
                 return True
-
-            report_file = self.output_dir / "manifest_report.json"
-            stdout_str = result.stdout.decode("utf-8", errors="replace")
-            report_file.write_text(stdout_str)
 
             if self.verbose:
                 print(f"  ✓ Generated: {report_file}")
 
             self.results["stages"]["manifest_validation"] = {
-                "status": "success",
+                "status": "success" if result.returncode == 0 else "blocked",
+                "returncode": result.returncode,
                 "output": str(report_file),
             }
 

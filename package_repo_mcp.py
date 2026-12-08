@@ -16,10 +16,23 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-try:
-    from mcp.server.fastmcp import FastMCP
-except ImportError:
-    print("Error: FastMCP not installed. Install with: pip install mcp", file=sys.stderr)
+def _load_mcp_server_class():
+    for modpath, clsname in (
+        ("mcp.server.fastmcp", "FastMCP"),
+        ("mcp.server.mcpserver", "MCPServer"),
+        ("fastmcp", "FastMCP"),
+    ):
+        try:
+            mod = __import__(modpath, fromlist=[clsname])
+            return getattr(mod, clsname)
+        except ImportError:
+            continue
+    return None
+
+
+FastMCP = _load_mcp_server_class()
+if FastMCP is None:
+    print("Error: FastMCP/MCPServer not installed. Install with: pip install mcp", file=sys.stderr)
     sys.exit(1)
 
 # Initialize MCP server
