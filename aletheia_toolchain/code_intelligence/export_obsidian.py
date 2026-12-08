@@ -551,8 +551,12 @@ def main() -> None:
         ("Tier 1 / Tier 2", "A Tier 1 node is a whole file; a Tier 2 node is a *slice* — one "
          "function, class or method with a line range. Coverage maps onto Tier 2, which is "
          "why slice counts, not file counts, carry the observation figures."),
-        ("Observed", "This code ran, in a real recorded run, and `observed_fraction` gives "
-         "the proportion of its lines that executed. A **measurement**, not an inference."),
+        ("Observed", "This code ran, in a real recorded run. A **measurement**, not an "
+         "inference. `observed_fraction` gives how much of it ran, but its denominator "
+         "differs by tier - a slice reports executed lines over its whole line range, a "
+         "file reports coverage.py's statement coverage - so the two are not comparable "
+         "and each is displayed with its unit named. An observed node with no fraction "
+         "means part of it ran and how much was not recorded, which is not zero."),
         ("Flow confidence (HIGH / MEDIUM / LOW)", "The slicer's *static* reconstruction of "
          "where a slice sits in an execution path, from call edges alone. A guess about "
          "structure — see [[Code Intelligence - Static Confidence vs Observation]] for why "

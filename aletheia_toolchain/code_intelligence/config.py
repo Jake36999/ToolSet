@@ -88,6 +88,13 @@ class Repo:
     test_root: Path
     pytest_serial: bool
     trace_note: str
+    # Directories inside this repository that hold somebody else's code, as
+    # repo-relative prefixes. Declared rather than guessed: a nested folder named
+    # `project-Mnemosyne-main` is this user's own backend, and one named
+    # `linux-80211n-csitool-master` is a vendored kernel tree, and no naming rule
+    # can tell them apart. Discovery reports candidates; a person confirms them
+    # here once.
+    exclude: tuple[str, ...] = ()
 
     @property
     def test_path(self) -> Path:
@@ -96,6 +103,19 @@ class Repo:
 
 class ConfigError(ValueError):
     """Raised for a repos.json that would produce a silently wrong store."""
+
+
+def _resolve_test_root(value: str | None, root: Path) -> Path:
+    """Absolute stays absolute; relative resolves against the repository root.
+
+    Both forms are natural to write and both now mean something. Silently
+    treating `".utility"` as a path from the current working directory is how a
+    trace came to look for tests in a directory that exists from nowhere.
+    """
+    if not value:
+        return root
+    p = Path(value)
+    return p if p.is_absolute() else root / p
 
 
 @lru_cache(maxsize=1)
@@ -135,9 +155,16 @@ def load_repos(path: str | None = None) -> dict[str, Repo]:
             # investment: re-tracing, vault authoring, remediation lists.
             legacy=bool(d.get("legacy", False)),
             test_dir=d.get("test_dir", "tests"),
-            test_root=Path(d["test_root"]) if d.get("test_root") else root,
+            # A relative `test_root` resolves against the repository root. It used
+            # to be taken as absolute whatever it looked like, so writing the
+            # natural thing - `".utility"` for a tool that lives in a subfolder -
+            # produced the bare relative path `.utility/librarian/tests`, which
+            # exists from nowhere. The trace then failed with WinError 267 and no
+            # mention of which repository or which path was wrong.
+            test_root=_resolve_test_root(d.get("test_root"), root),
             pytest_serial=bool(d.get("pytest_serial", False)),
             trace_note=d.get("trace_note", ""),
+            exclude=tuple(d.get("exclude", []) or []),
         )
     return out
 

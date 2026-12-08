@@ -1,6 +1,6 @@
 ---
 name: scout-repo
-description: Scout a large or unfamiliar repository - scan it, validate the manifest, compile a semantic bundle, check architecture against that bundle, optionally trace a runtime command (tests/build/entrypoint) for real timing and memory evidence, and gate everything into one SCOUT_REPORT.md. Use when asked to map a codebase's architecture, capture runtime dynamics, snapshot/compile a repo on demand, or "scout" / "review" / "map" an unfamiliar or messy project before working in it. Also the router for that whole decision: run it with --preflight-only to get a ~1s recommendation of which tool actually fits this repo (read directly / scout-repo / lmstudio-scout / query an existing graphify graph) before committing to any of them.
+description: "Scout a large or unfamiliar repository - scan it, validate the manifest, compile a semantic bundle, check architecture against that bundle, optionally trace a runtime command (tests/build/entrypoint) for real timing and memory evidence, and gate everything into one SCOUT_REPORT.md. Use when asked to map a codebase's architecture, capture runtime dynamics, snapshot/compile a repo on demand, or 'scout' / 'review' / 'map' an unfamiliar or messy project before working in it. Also the router for that whole decision: run it with --preflight-only to get a ~1s recommendation of which tool actually fits this repo (read directly / scout-repo / lmstudio-scout / query an existing graphify graph) before committing to any of them."
 ---
 
 # Aletheia Repository Scout Skill

@@ -226,10 +226,12 @@ reason the test suite is weighted the way it is.
 
 | | |
 |---|---|
-| Package | `aletheia_toolchain/code_intelligence/`, 18 modules |
+| Package | `aletheia_toolchain/code_intelligence/`, 20 modules |
 | Pipeline | 9 steps, dependency-ordered, `--check` reports without building |
-| Tests | 380 passing (289 pre-existing + 91 new, incl. 52 for the slicer) |
-| Vault | 553 visible notes: 15 cross-repo summaries, 180 Jarvis components, 78 ToolSet components |
+| Tests | 508 passing (289 pre-existing + 219 new, incl. 78 for the slicer) |
+| Store | 21,335 nodes — 2,224 files, 9,955 symbols, 6,307 members |
+| Vectors | 18,486 across 7 isolated collections |
+| Vault | 15 cross-repo summaries, 163 Jarvis components, 66 ToolSet components |
 
 **Open, and blocked on something other than effort:**
 
@@ -238,3 +240,188 @@ reason the test suite is weighted the way it is.
   one command away, deliberately not run.
 - ~~The slicer that underpins the store remains untested.~~ Tested and fixed;
   see [`semantic-slicer-assessment.md`](semantic-slicer-assessment.md).
+
+---
+
+## 9. Authored meaning, and saying what a result is
+
+Two complaints drove this phase, and they had the same root.
+
+The first: the notes read as a catalogue, and *"if I was to give a model only
+access to these notes as a way to work with the repository, they would be
+effectively blind until they open the file itself"*. The second: *"there seems to
+be no way to distinguish the level of abstraction we're working at."*
+
+Both are the store failing to say what a thing **is**. It could say what a symbol
+called, mutated and cost — everything inferable from structure — and nothing about
+what it was for, or how large a commitment opening it would be.
+
+### 9.1 The slicer discarded every authored word
+
+Measured across 2,446 Python files in the seven repositories:
+
+| Available | Present in source | Captured before |
+|---|---:|---:|
+| Symbol docstrings | 8,366 of 25,474 definitions (33%) | **0** |
+| Module docstrings | 946 of 2,446 files (39%) | **0** |
+| Decorators, base classes, raises | — | **0** |
+
+**4,263** of those now reach the store, 26% of its 16,262 non-duplicate symbols.
+The two denominators differ because the store excludes worktree duplicates and the
+raw scan counts every nested definition. The spread is worth seeing on its own:
+
+| Repository | Documented symbols |
+|---|---:|
+| `remember_me` (legacy) | 1,868 of 2,722 — **69%** |
+| `knowledge_compiler_engine` | 681 of 1,493 — 46% |
+| `network_management` | 287 of 1,212 — 24% |
+| `toolset` | 305 of 1,451 — 21% |
+| `mark_xlviii` | 520 of 3,701 — 14% |
+| `quantule_mapper` | 501 of 3,903 — 13% |
+| `agent_backend` (legacy) | 101 of 1,780 — **6%** |
+
+The two legacy repositories sit at both extremes, so age explains neither.
+
+The string `docstring` did not occur anywhere in `semantic_slicer_v7.0.py`. Every
+field in a slice record was inferred from structure; the one field the author had
+written was discarded before the store was ever built. Symbols are 16,672 of 18,896
+vectors, so the majority of the index carried no prose at all — which is precisely
+why a reader of the notes was blind.
+
+Seven additions, all language-agnostic:
+
+| Field | What it answers |
+|---|---|
+| `docstring` | what the author says it does |
+| `decorators` | declared role — `@app.route` is an endpoint, `@pytest.fixture` is scaffolding |
+| `bases` | `class Handler(BaseHandler)` states what it is |
+| `raises` | the exception surface |
+| `qualname` / `parent_type` | which class owns a method |
+| `arg_types` | declared parameter types |
+| `module_docstring` / `exports` | the file's own statement, and its declared interface |
+
+`raises` skips nested definitions deliberately: a `raise` inside an inner function
+belongs to that function, and attributing it outward would overstate the outer
+function's risk — the same conflation the side-effect fix removed in §6.
+
+### 9.2 A bare name was not an identity
+
+Slice ids were `file::name@body_hash`. Two identically-bodied methods in different
+classes of one file produced the *same* id, and the second silently replaced the
+first: **467 symbols (1.8%) were being lost**, with no error and no warning. Ids are
+now qualified. `__init__` alone appears 540 times in this corpus, and a bare label
+could never have told them apart.
+
+### 9.3 A rebuild was a merge
+
+Found while verifying the above, and worse than what found it.
+
+`build_tier_store` contained no `DELETE`. `INSERT OR REPLACE` updates a row whose id
+exists and leaves untouched one whose id has gone, so **every id that ever existed
+survived every rebuild**. Measured on the live store: **7,132 phantom rows and 9,862
+orphan node JSONs**, accumulated across every rename and deletion since it was
+first built.
+
+A phantom is worse than a missing row. It keeps a `json_path` that still resolves,
+so it embeds, ranks and returns exactly like a live node while describing code that
+is no longer there — and the store's entire claim is that a result can be opened.
+
+Fixed three ways: a repository's rows are cleared before it is rebuilt; unreferenced
+node JSONs are pruned after all repositories are built; and each build reports what
+it dropped, because silence is how this accumulated unnoticed. A schema migration
+was added alongside — adding a column to `SCHEMA` had left every existing store
+unable to insert, and deleting the database instead would discard the trace
+observations, the one layer that cannot be recomputed from source. The store went
+from 31,197 rows to 21,335.
+
+### 9.4 Levels are labels, not a gate
+
+The proposal was to make abstraction level explicit and *descend* it: search files,
+then search symbols only within the files chosen. Measured against flat search on 40
+queries before anything was built:
+
+| Task | Flat recall@10 | Ladder | Flat only | Ladder only | p |
+|---|---:|---:|---:|---:|---:|
+| Find the symbol | **67.5%** | 30.0% | 15 | **0** | < 0.0001 |
+| Find the file | **75.0%** | 30.0% | 18 | **0** | < 0.0001 |
+
+Diagnosed rather than accepted: step one recalled 30% at k=5 — exactly the ladder's
+ceiling — because file vectors held only a name, an import list and a call list.
+Enriching them lifted step one to 42%, and flat still won at p ≤ 0.013. The result
+survives fixing its own diagnosed cause, which makes it structural: a cascade cannot
+exceed its first stage's recall, and the correct file was off the shortlist 58% of
+the time.
+
+So level is **recorded and displayed, never used to filter by default**:
+
+    0 repo   1 subsystem   2 file   3 symbol   4 member (inside a class)
+
+Levels 3 and 4 became distinguishable only once the slicer recorded class ownership.
+Every node carries its level, its subsystem, and its **descent cost** — symbols in a
+file, lines in a symbol — so a result states what it is and what opening it costs.
+`--level` exists as an opt-in for a caller who already knows what they want, which
+is the one case a gate does not hurt.
+
+### 9.5 What enrichment did to retrieval
+
+The purpose text extracted in the previous phase went into the notes and stopped
+there; the index never saw it. Purpose, symbol docstrings and declared exports now
+go into file vectors, and docstrings, decorators, bases and raises into symbol
+vectors.
+
+Re-running the saved 40-query benchmark on the enriched index: **no significant
+change** (recall@1 discordant 5 before-only vs 1 after-only, p = 0.219; recall@5 and
+@10 unchanged).
+
+That is the honest result, and it is the expected one for *this* population. Those
+queries were deliberately selected from symbols with **no docstring**, to keep the
+grep baseline fair — so the targets gained nothing while every competing symbol
+gained text. It is a conservative test that cannot show the benefit it was asked
+about, which is why `benchmark_retrieval --documented` was added: the complementary
+population, with the docstring **stripped from the body before the query writer
+sees it**, so a sentence is never asked to retrieve its own paraphrase.
+
+37 queries over documented symbols in `mark_xlviii`:
+
+| Metric | Semantic | Keyword |
+|---|---:|---:|
+| recall@1 | **45.9%** | 13.5% |
+| recall@5 | **75.7%** | 35.1% |
+| recall@10 | **89.2%** | 45.9% |
+| MRR | 59.3% | 23.1% |
+
+Found by semantic only **17**, by keyword only **1**, McNemar **p = 0.000145**.
+
+89.2% against 67.5% on the undocumented set is *not* an attributable comparison —
+different queries over different symbols, and functions their authors bothered to
+document may simply be more distinctive. Isolating the variable required an
+ablation: the same 37 queries and the same 37 targets, with the symbol vectors
+rebuilt minus the docstring and nothing else changed, tier-2 on both sides so the
+field of competitors is identical.
+
+### 9.6 The ablation: it is the docstring, not the population
+
+3,701 symbol vectors re-embedded with the docstring removed and every other field
+left exactly as the live index has it — qualname, decorators, bases, raises,
+signature, calls, mutations. Same 37 queries, same 37 targets, one variable.
+
+| Metric | With docstring | Without | Delta |
+|---|---:|---:|---:|
+| recall@1 | 45.9% | 35.1% | **+10.8** |
+| recall@5 | 78.4% | 62.2% | **+16.2** |
+| recall@10 | 89.2% | 75.7% | **+13.5** |
+| MRR | 59.9% | 47.3% | **+12.5** |
+
+Rank changed on 15 of 37 queries: **14 improved with the docstring, 1 worsened.**
+Sign test **p = 0.0010**.
+
+The per-threshold McNemar tests each came out non-significant (p = 0.125, 0.070,
+0.063), and reporting only those would be misleading in the other direction: at
+recall@1 just 4 queries disagreed and at recall@10 just 5, so the best two-sided
+p **achievable** at those thresholds was 0.125 and 0.0625 respectively. Significance
+was unreachable by construction, not absent from the data. The sign test over all
+rank changes uses the information the thresholds discard and is unambiguous.
+
+Five targets moved from outside the top ten to inside it — `_plan_role_ordering_violations`
+to rank 1, `process_chunk` and `propose` to rank 2 — on the strength of one sentence
+the author had already written and the slicer had been throwing away.

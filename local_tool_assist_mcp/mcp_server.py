@@ -30,12 +30,22 @@ from local_tool_assist_mcp.compiler import (
     compile_python_bundle as _compile_bundle,
 )
 
-try:
-    from mcp.server.fastmcp import FastMCP as _FastMCP
-    _HAS_MCP = True
-except ImportError:  # pragma: no cover
-    _HAS_MCP = False
-    _FastMCP = None  # type: ignore
+def _load_mcp_server_class():
+    for modpath, clsname in (
+        ("mcp.server.fastmcp", "FastMCP"),
+        ("mcp.server.mcpserver", "MCPServer"),
+        ("fastmcp", "FastMCP"),
+    ):
+        try:
+            mod = __import__(modpath, fromlist=[clsname])
+            return getattr(mod, clsname)
+        except ImportError:
+            continue
+    return None
+
+
+_FastMCP = _load_mcp_server_class()
+_HAS_MCP = _FastMCP is not None
 
 # ---------------------------------------------------------------------------
 # Constants

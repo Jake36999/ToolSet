@@ -47,6 +47,10 @@ WATCHER = config.WATCHER
 # from a package subdirectory, `pytest_serial` for suites whose own config defeats
 # coverage. Encoding them as data is what stops this file from drifting back into
 # a hand-maintained list of special cases.
+class ConfigTargetError(RuntimeError):
+    """A registry entry that cannot be traced, named before any suite is run."""
+
+
 def targets(include_legacy: bool = False) -> list[tuple[str, str, str, str]]:
     """Which repositories to trace, from the registry rather than a hardcoded list.
 
@@ -57,6 +61,21 @@ def targets(include_legacy: bool = False) -> list[tuple[str, str, str, str]]:
     """
     out = []
     for slug, r in config.traceable_repos(include_legacy=include_legacy).items():
+        # Checked here rather than discovered by subprocess. A bad `test_root`
+        # previously surfaced as `NotADirectoryError: [WinError 267]` from deep
+        # inside a pytest invocation, naming neither the repository nor the path,
+        # and it halted the whole pipeline eight minutes in.
+        if not r.test_root.is_dir():
+            raise ConfigTargetError(
+                f"{slug}: test_root {r.test_root} is not a directory. A relative "
+                f"value in repos.json resolves against the repository root "
+                f"({r.root}); an absolute one is used as given.")
+        if not r.test_path.is_dir():
+            raise ConfigTargetError(
+                f"{slug}: no test directory at {r.test_path} "
+                f"(test_root={r.test_root}, test_dir={r.test_dir!r}). Fix the "
+                f"entry in repos.json, or set \"traceable\": false if this "
+                f"repository has no suite that can run here.")
         out.append((slug, str(r.test_root), r.test_dir, str(r.root)))
     return out
 
@@ -137,6 +156,10 @@ def upgrade_confidences(slug: str, root: str, cov_json: Path,
     data = json.loads(cov_json.read_text(encoding="utf-8"))
 
     executed: dict[str, set[int]] = {}
+    # Statement counts straight from coverage's own per-file summary, kept
+    # separately from `executed` because they answer a different question - see
+    # the file-level update below for why the two must not be conflated.
+    statements: dict[str, tuple[int, int]] = {}
     unmapped = 0
     for raw, info in (data.get("files") or {}).items():
         p = Path(raw)
@@ -149,6 +172,13 @@ def upgrade_confidences(slug: str, root: str, cov_json: Path,
         lines = set(info.get("executed_lines") or [])
         if lines:
             executed[rel] = executed.get(rel, set()) | lines
+        summary = info.get("summary") or {}
+        got, total = summary.get("covered_lines"), summary.get("num_statements")
+        if isinstance(got, int) and isinstance(total, int):
+            # Summed rather than replaced: two raw paths can resolve to one
+            # repo-relative path, and overwriting would report the last one.
+            a, b = statements.get(rel, (0, 0))
+            statements[rel] = (a + got, b + total)
     if unmapped:
         print(f"   note: {unmapped} covered file(s) fell outside {key_root.name} "
               f"and were ignored", flush=True)
@@ -188,6 +218,29 @@ def upgrade_confidences(slug: str, root: str, cov_json: Path,
                        SELECT DISTINCT parent_id FROM nodes
                        WHERE repo=? AND tier=2 AND observed=1 AND parent_id IS NOT NULL)""",
                 (slug, slug))
+
+    # ...and how much of it ran. This was previously left NULL, so every observed
+    # file reported `observed=1` with a fraction of nothing - rendered as
+    # "OBSERVED (0% of lines)", which claims the file ran and that none of it did.
+    #
+    # The denominator is coverage's own `num_statements`, not the file's line
+    # count, so this is **statement coverage** - a different quantity from the
+    # tier-2 fraction, which is executed lines over the slice's whole line span.
+    # They are deliberately not unified here: recomputing tier-2 on statements
+    # would move 320 of toolset's 431 observed slices by a mean of 25 points, and
+    # silently restating a published measurement is the failure this store exists
+    # to avoid. Each tier's denominator is named at the point of display instead.
+    #
+    # A file with no statements is skipped rather than recorded: coverage reports
+    # `percent_covered: 100.0` for an empty file, and inheriting that would assert
+    # full coverage of something that cannot run.
+    file_fractions = [
+        (round(got / total, 3), slug, rel)
+        for rel, (got, total) in statements.items() if total > 0
+    ]
+    con.executemany(
+        "UPDATE nodes SET observed_fraction=? "
+        "WHERE repo=? AND tier=1 AND source_file=? AND observed=1", file_fractions)
     con.commit()
 
     total2 = con.execute("SELECT COUNT(*) FROM nodes WHERE repo=? AND tier=2", (slug,)).fetchone()[0]

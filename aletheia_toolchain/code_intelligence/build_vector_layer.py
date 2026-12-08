@@ -29,7 +29,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import config
+from . import config, describe, levels
 
 STORE = config.STORE_DIR
 CHROMA_DIR = config.CHROMA_DIR
@@ -59,13 +59,25 @@ def embed(texts: list[str], timeout: int = 300) -> list[list[float]] | None:
         return None
 
 
-def node_text(rec: dict) -> str:
+def node_text(rec: dict, purpose: dict | None = None) -> str:
     """The text a node is found by.
 
-    Structure matters more than prose here: a reader searching for "where does
-    session state get written" is describing calls and mutations, not adjectives.
-    Identifiers are included verbatim because exact-name recall is the thing
-    embeddings are worst at and users rely on most.
+    Structure and prose both, in that order of specificity. Identifiers are
+    included verbatim because exact-name recall is the thing embeddings are worst
+    at and users rely on most — but structure alone was measurably not enough.
+
+    A file vector used to read `FILE config.py at core/config.py` followed by an
+    import list and a call list, with no statement of what the file was *for*.
+    Routing a query to the right file on that basis worked 30% of the time; with
+    the purpose text added it works 42%. The purpose was being extracted already
+    and written only into the notes — the index never saw it.
+
+    Symbols had the same hole and worse: a third of them carry a docstring, which
+    is the author saying outright what the thing does, and none of it was indexed
+    because the slicer discarded docstrings before the store was ever built.
+
+    `purpose` is the `describe()` result for the containing file, passed in rather
+    than computed here so one `DocIndex` serves a whole repository.
     """
     parts: list[str] = []
     kind = rec.get("kind")
@@ -75,6 +87,18 @@ def node_text(rec: dict) -> str:
     if kind == "file":
         parts.append(f"FILE {label} at {src}")
         meta = rec.get("metadata") or {}
+        # Purpose first: it is the only part of this vector written by a person,
+        # and it is what a question about behaviour actually matches against.
+        doc = (meta.get("module_docstring") or "").strip()
+        stated = ((purpose or {}).get("purpose")
+                  or (purpose or {}).get("text") or "").strip()
+        for text in (doc, stated):
+            if text and text not in parts:
+                parts.append(text)
+        for sym_name, sym_doc in ((purpose or {}).get("symbols") or [])[:8]:
+            parts.append(f"{sym_name}: {sym_doc}")
+        if meta.get("exports"):
+            parts.append("exports: " + ", ".join(map(str, meta["exports"][:20])))
         if meta.get("is_entry_point"):
             parts.append("entry point")
         conns = rec.get("connections") or {}
@@ -88,7 +112,18 @@ def node_text(rec: dict) -> str:
             parts.append("calls: " + ", ".join(names[:25]))
     else:
         meta = rec.get("metadata") or {}
-        parts.append(f"{label} ({meta.get('type') or 'slice'}) in {src}")
+        qual = meta.get("qualname") or label
+        parts.append(f"{qual} ({meta.get('type') or 'slice'}) in {src}")
+        if meta.get("docstring"):
+            parts.append(str(meta["docstring"]).strip())
+        # A decorator or a base class states a role nothing in the body does:
+        # `pytest.fixture` is scaffolding, `app.route` is an HTTP entry point.
+        if meta.get("decorators"):
+            parts.append("decorated with: " + ", ".join(map(str, meta["decorators"][:6])))
+        if meta.get("bases"):
+            parts.append("extends: " + ", ".join(map(str, meta["bases"][:6])))
+        if meta.get("raises"):
+            parts.append("raises: " + ", ".join(map(str, meta["raises"][:6])))
         # Take only args/returns from the signature. Its `calls` list repeats
         # fully-qualified paths that are already emitted below, and at 300 chars
         # that repetition crowded out every actual identifier - the embedding
@@ -154,11 +189,54 @@ def main() -> None:
         except Exception:
             pass
 
+        # Vectors whose node no longer exists. `build_tier_store` clears a repo's
+        # rows before rebuilding and prunes its orphaned JSON, but nothing did the
+        # same here: a renamed or deleted symbol left its vector behind, still
+        # searchable, pointing at a SQLite row that no longer resolves. Same
+        # defect as the 7,132 phantom rows, one layer further out.
+        live = {r["node_id"] for r in rows}
+        orphans = sorted(existing - live)
+        if orphans:
+            for i in range(0, len(orphans), 2000):
+                coll.delete(ids=orphans[i:i + 2000])
+            print(f"    pruned {len(orphans):,} vectors whose node no longer exists",
+                  flush=True)
+            existing -= set(orphans)
+
         todo = [r for r in rows if r["node_id"] not in existing]
         print(f"=== {repo}: {len(rows)} nodes, {len(todo)} to embed ===", flush=True)
         if not todo:
             summary[repo] = {"total": len(rows), "embedded": 0, "skipped": len(rows)}
             continue
+
+        # One index per repository, not one scan per file. Built only over the
+        # files actually being embedded, and only when the checkout is present -
+        # a repository indexed from a bundle whose source has moved still embeds,
+        # it just embeds without the documented purposes.
+        doc_index = None
+        try:
+            r_cfg = config.repo(repo)
+            if r_cfg.root.exists():
+                doc_index = describe.DocIndex(
+                    r_cfg.root,
+                    sorted({str(r["source_file"]) for r in rows if r["source_file"]}),
+                    repo=repo)
+        except Exception as exc:  # noqa: BLE001
+            print(f"    no documentation index ({exc}); embedding structure only",
+                  flush=True)
+        purpose_cache: dict[str, dict] = {}
+
+        def purpose_for(source_file: str) -> dict | None:
+            """Describe the containing file once, however many nodes cite it."""
+            if doc_index is None or not source_file:
+                return None
+            if source_file not in purpose_cache:
+                try:
+                    purpose_cache[source_file] = describe.describe(
+                        r_cfg.root, source_file, repo, index=doc_index)
+                except Exception:  # noqa: BLE001
+                    purpose_cache[source_file] = {}
+            return purpose_cache[source_file]
 
         added = failed = 0
         started = time.time()
@@ -197,21 +275,39 @@ def main() -> None:
                     rec = json.loads(p.read_text(encoding="utf-8"))
                 except (json.JSONDecodeError, OSError):
                     continue
-                text = node_text(rec)
+                text = node_text(
+                    rec, purpose_for(str(r["source_file"] or ""))
+                    if int(r["tier"]) == 1 else None)
                 if not text.strip():
                     continue
                 docs.append(text)
                 ids.append(r["node_id"])
                 # Metadata carries the *facts* so retrieval can filter before
                 # ranking. Chroma rejects None, so every value is coerced.
+                lvl = levels.label(rec, repo)
                 metas.append({
                     "repo": repo,
                     "tier": int(r["tier"]),
+                    # The level a result can *state* about itself. Never used as a
+                    # filter by default: descending levels was measured against
+                    # flat search and lost at p < 0.0001. Carried so a result can
+                    # say what it is and what opening it would cost.
+                    "abstraction_level": int(lvl["abstraction_level"]),
+                    "level_name": str(lvl["level_name"]),
+                    "subsystem": str(lvl["subsystem"]),
+                    "descent_cost": int(lvl["descent_cost"]),
+                    "address": str(lvl["address"]),
                     "kind": str(r["kind"] or ""),
                     "source_file": str(r["source_file"] or ""),
                     "label": str(r["label"] or ""),
                     "observed": int(r["observed"] or 0),
-                    "observed_fraction": float(r["observed_fraction"] or 0.0),
+                    # -1.0, not 0.0, for an unmeasured node. Chroma rejects None,
+                    # and coercing it to zero makes "no measurement" indistinguishable
+                    # from "measured, nothing ran" - the confusion that had every
+                    # observed file reporting 0% coverage. `staleness.sync_to_chroma`
+                    # uses the same sentinel.
+                    "observed_fraction": (-1.0 if r["observed_fraction"] is None
+                                          else float(r["observed_fraction"])),
                     "risk_level": str(r["risk_level"] or ""),
                     # Every filterable fact is written here, not left to a later
                     # step. staleness/tag_nodes also sync into Chroma, but if

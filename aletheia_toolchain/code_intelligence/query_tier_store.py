@@ -25,7 +25,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from . import config
+from . import config, levels
 
 STORE = config.STORE_DIR
 CHROMA_DIR = config.CHROMA_DIR
@@ -71,6 +71,15 @@ def build_where(args) -> dict | None:
         clauses.append({"is_entry_point": {"$eq": 1}})
     if args.kind:
         clauses.append({"kind": {"$eq": args.kind}})
+    # Opt-in only, and never a default. Restricting retrieval to a level is a
+    # gate, and gating was measured: file-then-symbol descent found 30% of what
+    # flat search found and nothing flat search missed. Offered because a caller
+    # who *wants* only modules is not making that mistake - they already know
+    # what they are looking for, which is exactly the case the gate does not hurt.
+    if args.level:
+        want = [k for k, v in levels.NAMES.items() if v in args.level]
+        clauses.append({"abstraction_level": {"$in": want}} if len(want) > 1
+                       else {"abstraction_level": {"$eq": want[0]}})
     if args.no_tests:
         clauses.append({"is_test": {"$eq": 0}})
     if args.tests_only:
@@ -84,6 +93,29 @@ def build_where(args) -> dict | None:
     return clauses[0] if len(clauses) == 1 else {"$and": clauses}
 
 
+def describe_observation(n: dict) -> str:
+    """What the runtime evidence actually says, with its denominator named.
+
+    Three states, not two. The missing one caused the defect this replaced: a file
+    node carries `observed=1` from having a slice that ran, but its fraction was
+    never computed, and `or 0` turned "not recorded" into the assertion
+    `OBSERVED (0% of lines)` - simultaneously claiming the file ran and that none
+    of it did. An absent measurement must read as absent.
+
+    The denominator differs by tier and is therefore stated rather than implied.
+    A file's fraction is coverage's own statement coverage; a slice's is executed
+    lines over its whole line span, blank and comment lines included. Printing
+    both as "% of lines" invited a comparison that is not valid.
+    """
+    if not n.get("observed"):
+        return "not observed in any traced run"
+    frac = n.get("observed_fraction")
+    if frac is None:
+        return "OBSERVED (part of it ran; coverage not recorded for this node)"
+    unit = "of its statements" if n.get("tier") == 1 else "of its lines"
+    return f"OBSERVED ({int(round(100 * frac))}% {unit})"
+
+
 def enrich(node_ids: list[str]) -> dict[str, dict]:
     """Pull the canonical row. Chroma metadata is a copy; SQLite is the source."""
     if not node_ids:
@@ -95,7 +127,8 @@ def enrich(node_ids: list[str]) -> dict[str, dict]:
         f"""SELECT node_id, repo, tier, kind, label, source_file, start_line, end_line,
                    json_path, source_link, risk_level, flow_confidence,
                    COALESCE(observed,0) observed, observed_fraction, evidence, best_date,
-                   COALESCE(observation_stale,0) observation_stale
+                   COALESCE(observation_stale,0) observation_stale,
+                   abstraction_level, qualname, subsystem, descent_cost
             FROM nodes WHERE node_id IN ({marks})""", node_ids).fetchall()
     con.close()
     return {r["node_id"]: dict(r) for r in rows}
@@ -125,6 +158,10 @@ def main() -> None:
     # No --include-duplicates flag: duplicates are not embedded at all, so it
     # could only ever be a no-op that looked like a working option. Their SQLite
     # rows remain, with canonical_of pointing at the original.
+    ap.add_argument("--level", action="append",
+                    choices=[v for k, v in sorted(levels.NAMES.items()) if k >= 2],
+                    help="restrict to an abstraction level; repeatable. "
+                         "Off by default - levels are labels, not a filter")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
@@ -182,16 +219,29 @@ def main() -> None:
         # Observation is stated as its own line because it is the one field that
         # is a measurement rather than a reconstruction, and the two must not
         # read as equivalent.
-        obs = (f"OBSERVED ({int(round(100 * (n.get('observed_fraction') or 0)))}% of lines)"
-               if n.get("observed") else "not observed in any traced run")
+        obs = describe_observation(n)
         if n.get("observation_stale"):
             # Stale is not the same claim as unobserved: the evidence expired,
             # which calls for a re-trace, not for writing a test.
             obs += " [STALE - file changed since the trace]"
         flow = n.get("flow_confidence")
         static = f"static flow: {flow}" if flow else "no static flow position"
-        print(f"\n{i}. [{h['repo']}] {n.get('label') or h['node_id']}   (sim {sim:.3f})")
-        print(f"   {n.get('source_file')}:{n.get('start_line')}-{n.get('end_line')}")
+        # What this result *is*, stated before what is true about it. A reader
+        # could not previously tell a 900-line module from a four-line helper
+        # without opening one of them, and the cost of opening is the thing being
+        # optimised. The level is stated, never used to filter by default:
+        # descending levels was measured against flat search and lost, p < 0.0001.
+        alevel = n.get("abstraction_level") or 0
+        cost, unit = n.get("descent_cost") or 0, levels.UNITS.get(alevel, "")
+        band = levels.name(alevel).upper() + (f", {cost} {unit}" if cost and unit else "")
+        print(f"\n{i}. [{h['repo']}] {n.get('qualname') or n.get('label') or h['node_id']}"
+              f"   (sim {sim:.3f})")
+        print(f"   {band}" + (f"  |  {n['subsystem']}" if n.get("subsystem") else ""))
+        # A file node has no line range, and printing `:None-None` for one reads
+        # as missing data rather than as the whole file being the answer.
+        span = (f":{n['start_line']}-{n['end_line']}"
+                if n.get("start_line") and n.get("end_line") else "")
+        print(f"   {n.get('source_file')}{span}")
         print(f"   {obs} | {static}"
               + (f" | risk {n['risk_level']}" if n.get("risk_level") else ""))
         if n.get("source_link"):

@@ -150,15 +150,19 @@ class TestToolSchemas(unittest.TestCase):
     def setUp(self):
         self._tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
 
+    @staticmethod
+    def _schema(tool):
+        return getattr(tool, "input_schema", None) or getattr(tool, "inputSchema", None)
+
     def test_each_tool_has_input_schema(self):
         for name, tool in self._tools.items():
-            self.assertIsInstance(tool.inputSchema, dict,
-                                  f"{name!r} missing inputSchema")
+            self.assertIsInstance(self._schema(tool), dict,
+                                  f"{name!r} missing input schema")
 
     def test_each_schema_is_object_type(self):
         for name, tool in self._tools.items():
             self.assertEqual(
-                tool.inputSchema.get("type"), "object",
+                self._schema(tool).get("type"), "object",
                 f"{name!r} schema type is not 'object'",
             )
 
@@ -166,14 +170,14 @@ class TestToolSchemas(unittest.TestCase):
         forbidden_fields = {"shell", "shell_command", "delete", "write_file",
                             "path_to_read_anywhere", "exec", "execute"}
         for name, tool in self._tools.items():
-            props = tool.inputSchema.get("properties", {})
+            props = self._schema(tool).get("properties", {})
             overlap = forbidden_fields & set(props)
             self.assertEqual(overlap, set(),
                              f"Tool {name!r} exposes forbidden fields: {overlap}")
 
     def test_only_lint_tool_command_has_command_field(self):
         for name, tool in self._tools.items():
-            props = tool.inputSchema.get("properties", {})
+            props = self._schema(tool).get("properties", {})
             if name == "lint_tool_command":
                 self.assertIn("command", props,
                               "lint_tool_command must have 'command' field")
@@ -182,7 +186,7 @@ class TestToolSchemas(unittest.TestCase):
                                  f"{name!r} must not expose 'command' field")
 
     def test_create_session_has_required_objective_and_target_repo(self):
-        schema = self._tools["create_session"].inputSchema
+        schema = self._schema(self._tools["create_session"])
         required = schema.get("required", [])
         self.assertIn("objective", required)
         self.assertIn("target_repo", required)
@@ -191,17 +195,17 @@ class TestToolSchemas(unittest.TestCase):
         runner_tools = {"scan_directory", "validate_manifest",
                         "lint_tool_command", "run_semantic_slice"}
         for name in runner_tools:
-            schema = self._tools[name].inputSchema
+            schema = self._schema(self._tools[name])
             required = schema.get("required", [])
             self.assertIn("session_id", required, f"{name!r} must require session_id")
 
     def test_read_report_has_session_id_required(self):
-        schema = self._tools["read_report"].inputSchema
+        schema = self._schema(self._tools["read_report"])
         self.assertIn("session_id", schema.get("required", []))
 
     def test_compile_and_archive_tools_have_session_id_required(self):
         for name in ("compile_handoff_report", "archive_session_yaml"):
-            schema = self._tools[name].inputSchema
+            schema = self._schema(self._tools[name])
             self.assertIn("session_id", schema.get("required", []),
                           f"{name!r} must require session_id")
 

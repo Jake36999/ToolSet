@@ -266,3 +266,87 @@ prevent exactly this, but nothing forces it to be bumped when analysis logic cha
 It is now commented to say so. This belongs in the same family as every other entry in
 the failure catalogue: **the tool cached its own output keyed on its input, and a
 change of logic without a change of key is invisible.**
+
+---
+
+## 7. Second pass: the authored layer
+
+The assessment above holds, with one omission it did not catch. Everything §1 called
+sound is *inference from structure* — boundaries, calls, mutations, ranges. The
+slicer recorded none of what the author had written.
+
+Measured across 2,446 Python files: **8,366 symbol docstrings (33% of symbols)** and
+**946 module docstrings (39% of files)**, all discarded. The string `docstring` did
+not appear anywhere in the file. Nor did decorators, base classes, or the exception
+surface — each an explicit declaration of role that no amount of call-graph analysis
+recovers. `@pytest.fixture` says "test scaffolding" in a way that a function's body
+never will.
+
+### 7.1 Identity was not unique
+
+`_canonical_slice_id` built `file::name@body_hash` from the **bare** name. Two
+identically-bodied methods in different classes of one file collide, and the second
+overwrites the first — **467 symbols (1.8%) lost silently** across the seven
+repositories. Names are now qualified through the enclosing class or function, using
+a scope stack maintained around `generic_visit` and popped in its own `finally` so a
+child that raises cannot corrupt its siblings' scope.
+
+This is the same class of defect as DEFECT-1: a claim built on a key that is not
+specific enough to carry it.
+
+### 7.2 What was added
+
+| Field | Kind | Note |
+|---|---|---|
+| `docstring` | authored | capped at `MAX_DOCSTRING_CHARS` so one essay cannot dominate a bundle |
+| `decorators` | declared | target only; arguments are configuration, not claim |
+| `bases` | declared | dotted bases resolve (`mixins.Loggable`) |
+| `raises` | declared | **nested definitions excluded** — an inner `raise` is not the outer function's risk |
+| `qualname`, `parent`, `parent_type` | structural | `parent_type` separates a method from a closure |
+| `signature.arg_types` | declared | additive; `args` is unchanged for existing consumers |
+| `module_docstring`, `exports` | authored | file level; `__all__` is the author naming the interface |
+
+`AST_CACHE_VERSION` was bumped to `agnostic-stage4-v7.4-docstrings-qualnames`,
+which is the lesson from §6 applied rather than re-learned.
+
+### 7.3 Revised verdict
+
+**As a semantic extractor: now yes.** The earlier verdict — sound on structure —
+was accurate and incomplete. A slicer that reads a file and throws away the one
+sentence explaining it is not extracting semantics, whatever its call graph does.
+It now records what the author declared alongside what the AST implies, and keeps
+the two distinguishable: `docstring` is quoted, never paraphrased, and every other
+field remains inference.
+
+### 7.4 Project-agnostic is not language-agnostic
+
+The stated goal for these scripts was that they stop being project-specific. On that
+narrow claim the analysis layer passes: the only project names left in
+`semantic_slicer_v7.0.py` are provenance comments recording where a measurement came
+from, the component vocabulary is generic software English (`test`, `model`,
+`service`, `handler`, `util`, `route`, `dao`, `audit`), and the extractor imports and
+runs against seven unrelated repositories with no configuration. The one coupling is
+the CLI's `aletheia_tool_core` config helper, which the analysis path does not touch.
+
+But **project-agnostic and language-agnostic are different claims**, and the second
+is not true. Measured over the 2,224 indexed files:
+
+| Extension | Files | With extracted symbols |
+|---|---:|---:|
+| `.py` | 1,436 | 1,277 |
+| `.js` | 442 | **0** |
+| `.rs` | 151 | **0** |
+| `.tsx` | 114 | **0** |
+| `.ps1` | 53 | **0** |
+| `.sh` | 28 | **0** |
+
+**788 files — 35% of the store — have no AST layer at all.** They exist as tier-1
+nodes with a path and an import guess, and nothing below: no slices, no call edges,
+no docstrings, no risk score, and no abstraction level finer than `file`. Every
+measurement in this document describes the Python 65%.
+
+That is a scope decision rather than a defect — `ast` is Python's, and nothing
+equivalent ships in the standard library. It is recorded here because "agnostic" is
+otherwise easy to read as a stronger claim than the evidence supports, and because
+a JS/TS extractor would bring 556 files (25% of the corpus) into the layer that
+everything else in this system consumes.

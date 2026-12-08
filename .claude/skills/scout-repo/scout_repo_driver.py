@@ -301,12 +301,12 @@ class ScoutRepoDriver:
             print(f"Error creating output directory: {e}")
             return False
 
-    def _config_flags(self) -> List[str]:
+    def _config_flags(self, profile_flag: str = "--profile") -> List[str]:
         flags: List[str] = []
         if self.config_file and self.config_file.exists():
             flags += ["--config", str(self.config_file)]
             if self.profile:
-                flags += ["--profile", self.profile]
+                flags += [profile_flag, self.profile]
         return flags
 
     # ---- Pipeline stages ---------------------------------------------
@@ -346,7 +346,7 @@ class ScoutRepoDriver:
             "--format", "json",
             "-o", str(out),
             "--base-dir", str(self.repo_path),
-        ] + self._config_flags()
+        ] + self._config_flags("--task-profile")
         self._run("slice", "semantic_slicer_v7.0.py", args, 600)
         self.bundle_json = out if out.exists() else None
 
